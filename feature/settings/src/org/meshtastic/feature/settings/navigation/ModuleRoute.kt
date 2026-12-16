@@ -92,6 +92,7 @@ enum class ModuleRoute(
         SettingsRoute.RangeTest,
         Res.drawable.ic_speed,
         RANGE_TEST_CONFIG_TYPE.value,
+        hasReadFanOut = true,
     ),
     TELEMETRY(
         Res.string.telemetry,

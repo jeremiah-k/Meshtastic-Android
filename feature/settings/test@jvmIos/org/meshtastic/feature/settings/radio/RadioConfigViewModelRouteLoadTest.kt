@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import org.meshtastic.core.model.Node
+import org.meshtastic.core.model.util.RANGE_TEST_CONFIG_TYPE
 import org.meshtastic.core.repository.AdminController
 import org.meshtastic.core.testing.radio.FakeStaticRadioConfigRepository
 import org.meshtastic.feature.settings.navigation.ConfigRoute
@@ -57,7 +58,12 @@ class RadioConfigViewModelRouteLoadTest : RadioConfigViewModelTestBase() {
             ConfigRoute.entries.filter(ConfigRoute::hasReadFanOut).toSet(),
         )
         assertEquals(
-            setOf(ModuleRoute.CANNED_MESSAGE, ModuleRoute.EXT_NOTIFICATION, ModuleRoute.MESH_BEACON),
+            setOf(
+                ModuleRoute.CANNED_MESSAGE,
+                ModuleRoute.EXT_NOTIFICATION,
+                ModuleRoute.MESH_BEACON,
+                ModuleRoute.RANGE_TEST,
+            ),
             ModuleRoute.entries.filter(ModuleRoute::hasReadFanOut).toSet(),
         )
     }
@@ -152,6 +158,37 @@ class RadioConfigViewModelRouteLoadTest : RadioConfigViewModelTestBase() {
             adminController.callsTo(AdminController::getConfig),
             listOf(456, AdminMessage.ConfigType.LORA_CONFIG.value),
         )
+    }
+
+    @Test
+    fun `RANGE_TEST route on a remote node reads the primary channel and the range test module config`() = runTest {
+        val localNode = Node(num = 100, user = User.Builder().also { wb -> wb.id = "!100" }.build())
+        val remoteNode =
+            Node(
+                num = 456,
+                user = User.Builder().also { wb -> wb.id = "!456" }.build(),
+                metadata = DeviceMetadata.Builder().also { wb -> wb.firmware_version = "2.8.0" }.build(),
+            )
+        nodeRepository.setNodes(listOf(localNode, remoteNode))
+        nodeRepository.setMyNodeInfo(myNodeInfo(myNodeNum = 100))
+        viewModel = createViewModel(destNum = 456)
+
+        viewModel.setResponseStateLoading(ModuleRoute.RANGE_TEST)
+        advanceUntilIdle()
+
+        // Pins ModuleRoute.RANGE_TEST.type: the default (0) would fetch MQTT_CONFIG instead.
+        assertContains(
+            adminController.callsTo(AdminController::getModuleConfig),
+            listOf(456, RANGE_TEST_CONFIG_TYPE.value),
+        )
+        assertEquals(
+            0,
+            adminController.callsTo(AdminController::getModuleConfig).count {
+                it[0] == 456 && it[1] == AdminMessage.ModuleConfigType.MQTT_CONFIG.value
+            },
+        )
+        // Pins the loadModuleRoute fan-out that fills the editor's public-primary-channel gate.
+        assertContains(adminController.callsTo(AdminController::getChannel), listOf(456, 0))
     }
 
     @Test
