@@ -1176,6 +1176,15 @@ open class RadioConfigViewModel(
             )
             if (!Capabilities(radioConfigState.value.metadata?.firmware_version).supportsMeshBeacon) return
         }
+        if (route == ModuleRoute.RANGE_TEST) {
+            // The editor's public-primary-channel gate needs the remote primary channel, because a remote session's
+            // local channel snapshot is empty until read, which would read as a zero-length PSK and disable the editor.
+            launchRead(
+                "getChannel0ForRangeTest",
+                { adminController.getChannel(destNum, 0) },
+                ::applyChannel,
+            )
+        }
         launchRead(
             "getModuleConfig",
             { adminController.getModuleConfig(destNum, route.type) },
