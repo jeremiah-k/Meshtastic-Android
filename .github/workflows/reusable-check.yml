@@ -371,8 +371,9 @@ jobs:
           retention-days: 7
 
   # ── Desktop Build ───────────────────────────────────────────────────
-  # Linux legs always run when requested; macOS and Windows (macOS bills at 10x) only when ci-scope finds a change
-  # that their jobs read.
+  # Linux legs always run when requested; Windows only when ci-scope finds a change that its job reads.
+  # Fork review scaffold: macOS legs are removed from the fork's CI — they time out and queue for hours on
+  # the macOS runner pool, and Meshtastic-Android work here is rarely macOS-specific.
   desktop-scope:
     name: Desktop scope
     if: inputs.run_desktop_builds == true || inputs.run_ios_compile == true
@@ -403,7 +404,7 @@ jobs:
           if [ "$SCOPE" = false ]; then
             echo 'os=["ubuntu-24.04","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
           else
-            echo 'os=["macos-latest","windows-latest","ubuntu-24.04","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
+            echo 'os=["windows-latest","ubuntu-24.04","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
           fi
 
   build-desktop:
