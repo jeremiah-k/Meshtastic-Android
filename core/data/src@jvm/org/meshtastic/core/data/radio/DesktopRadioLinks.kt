@@ -72,6 +72,7 @@ class DesktopRadioLinks(
                 awaitBluetooth()
                 transport
             },
+            failureReason = ::bleFailureReason,
             close = transport::shutdown,
         )
     }
