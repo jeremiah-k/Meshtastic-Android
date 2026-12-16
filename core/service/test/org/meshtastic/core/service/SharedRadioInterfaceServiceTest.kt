@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -529,6 +530,57 @@ class SharedRadioInterfaceServiceTest {
             ),
             errors,
         )
+    }
+
+    // The refusal names a reconnect before any connection and a terminal Failed after one; a reconnect after a
+    // working connection stays quiet. Each state is awaited on the published flow before the next is set, so
+    // wasmJs conflation cannot skip an occasion, and each error is awaited as an event, not read off a list.
+    @Test
+    fun `a scan registration refusal surfaces until the link has connected`() = runTest(testDispatcher) {
+        val service = service()
+        val errors = Channel<String>(Channel.UNLIMITED)
+        backgroundScope.launch { service.connectionError.collect { errors.send(it) } }
+        service.connect()
+        val link = links.opened.single()
+        val refused = MeshtasticException.Transport("scan registration refused")
+        link.reasons[refused] = TransportDisconnectReason.BleScanRegistrationFailed
+        val scan = connectionErrorText(TransportDisconnectReason.BleScanRegistrationFailed)
+        val firmware = connectionErrorText(TransportDisconnectReason.FirmwareTooOld)
+
+        link.connection.value = ConnectionState.Reconnecting(refused, attempt = 1)
+        assertEquals(scan, errors.receive(), "the first reconnect names the refusal")
+
+        link.connection.value = ConnectionState.Connected
+        serviceRepository.connectionState.first { it is ConnectionState.Configuring }
+        link.connection.value = ConnectionState.Reconnecting(refused, attempt = 1)
+        serviceRepository.connectionState.first { it is ConnectionState.Reconnecting }
+        link.connection.value =
+            ConnectionState.Failed(MeshtasticException.FirmwareTooOld(required = 30, present = 20))
+        assertEquals(firmware, errors.receive(), "a reconnect after a working connection stays quiet")
+
+        link.connection.value = ConnectionState.Failed(refused)
+        assertEquals(scan, errors.receive(), "a terminal Failed still dispatches the refusal")
+    }
+
+    // A link that never connected names the refusal on its first Failed; an unnamed cause stays silent. The
+    // unnamed state is awaited on the published flow before the named one is driven, so its silence is proven,
+    // not conflated away, and the first error event the pipeline ever delivers must be the refusal's.
+    @Test
+    fun `a scan registration refusal names a first failure`() = runTest(testDispatcher) {
+        val service = service()
+        val errors = Channel<String>(Channel.UNLIMITED)
+        backgroundScope.launch { service.connectionError.collect { errors.send(it) } }
+        service.connect()
+        val link = links.opened.single()
+        val refused = MeshtasticException.Transport("scan registration refused")
+        link.reasons[refused] = TransportDisconnectReason.BleScanRegistrationFailed
+        val scan = connectionErrorText(TransportDisconnectReason.BleScanRegistrationFailed)
+        val unrelated = MeshtasticException.Transport("GATT 133")
+
+        link.connection.value = ConnectionState.Failed(unrelated)
+        serviceRepository.connectionState.first { it == ConnectionState.Failed(unrelated) }
+        link.connection.value = ConnectionState.Failed(refused)
+        assertEquals(scan, errors.receive(), "a first Failed names the refusal")
     }
 
     /** Persists like DataStore: a write lands only when the test commits it, in order. */
