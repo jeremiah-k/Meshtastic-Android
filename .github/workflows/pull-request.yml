@@ -2,7 +2,9 @@ name: Pull Request CI
 
 on:
   pull_request:
-    branches: [ main, "release/**" ]
+    branches: [ main, "release/**", "develop", "jkdevelop", "**-dev", "**-review",
+                fix/connections-disconnected-retry, fix/connect-adapter-off-recovery ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,7 +19,7 @@ jobs:
     name: Changes
     # scheduled-baseline changes only the androidApp baseline profile, which
     # no PR job builds; the merge queue still runs everything.
-    if: github.repository == 'meshtastic/Meshtastic-Android' && !( github.head_ref == 'scheduled-updates' || github.head_ref == 'scheduled-baseline' )
+    if: github.head_ref != 'scheduled-updates' && github.head_ref != 'scheduled-baseline'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 10
     outputs:
@@ -135,7 +137,6 @@ jobs:
   # a one-line translation fix never triggers a full assemble/test cycle.
   check-metadata:
     name: Metadata
-    if: github.repository == 'meshtastic/Meshtastic-Android'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     permissions:
@@ -234,8 +235,8 @@ jobs:
       run_android_build: ${{ needs.check-changes.outputs.android == 'true' || needs.check-changes.outputs.desktop == 'true' }}
       # The desktop executable jar uploads on every run that builds it, so reviewers can run a PR's desktop build.
       run_desktop_builds: ${{ needs.check-changes.outputs.desktop == 'true' }}
-      # The only iOS compile any job gets; ci-scope skips it for a PR whose changes the iOS build never reads.
-      run_ios_compile: ${{ needs.check-changes.outputs.android == 'true' || needs.check-changes.outputs.desktop == 'true' }}
+      # Fork review scaffold: iOS compile is disabled for in-fork review PRs.
+      run_ios_compile: false
       run_licenses_check: ${{ needs.check-changes.outputs.licenses == 'true' }}
       run_web_build: ${{ needs.check-changes.outputs.web == 'true' }}
       run_web_tests: ${{ needs.check-changes.outputs.web == 'true' }}
