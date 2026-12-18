@@ -73,20 +73,23 @@ internal fun runBoundedLogcatCapture(process: Process, timeoutSeconds: Long): Lo
             }
         }
     try {
+        var interrupted = false
         val finished =
             try {
                 process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
+                interrupted = true
                 // An interrupt racing the child's exit is not a timeout: the capture completed and must report
-                // Finished with its full output, not TimedOut. The drain is joined before the flag is restored — a
-                // set flag would end the grace join immediately and drop the output's tail.
-                if (!process.isAlive) {
-                    joinGracefully(drain, DRAIN_GRACE_MILLIS)
+                // Finished with its full output, not TimedOut. A live child restores the caller's interrupt flag
+                // right away so the stand-down's bounded waits end immediately; an exited child defers the restore
+                // until the grace join below has run — a set flag would end the join immediately and drop the
+                // output's tail.
+                if (process.isAlive) {
                     Thread.currentThread().interrupt()
-                    return LogcatProcessResult.Finished(exitCode = process.exitValue(), output = output.toString())
+                    false
+                } else {
+                    true
                 }
-                Thread.currentThread().interrupt()
-                false
             }
         if (!finished) {
             process.destroyForcibly()
@@ -101,6 +104,9 @@ internal fun runBoundedLogcatCapture(process: Process, timeoutSeconds: Long): Lo
             return LogcatProcessResult.TimedOut(output.toString())
         }
         joinGracefully(drain, DRAIN_GRACE_MILLIS)
+        if (interrupted) {
+            Thread.currentThread().interrupt()
+        }
         return LogcatProcessResult.Finished(exitCode = process.exitValue(), output = output.toString())
     } finally {
         // Already-exited processes ignore this; a wedged one is killed here, and closing the stream releases a drain
