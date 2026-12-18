@@ -17,7 +17,6 @@
 package org.meshtastic.feature.settings.debugging
 
 import co.touchlab.kermit.Logger
-import java.util.concurrent.TimeUnit
 
 /**
  * Dumps this app's own logcat via [LogcatCapturePlan.argv]: explicit buffers (main, system, crash, events) in the
@@ -27,20 +26,32 @@ import java.util.concurrent.TimeUnit
  * requested. Best-effort: the capture outcome is classified via [LogcatCapturePlan.classify] — an empty capture (a
  * fresh pid after a restart has no history) and a nonzero logcat exit both export as loud single-line markers carrying
  * pid, exit code and reason, so a silent App Logcat section always means a quiet incident; a successful capture returns
- * logcat's output verbatim. ProcessBuilder with a merged stderr avoids a pipe-buffer deadlock, and the bounded wait
- * keeps a stuck capture from tying up the IO thread.
+ * logcat's output verbatim. [runBoundedLogcatCapture] drains the merged stream while the process runs, so the wait
+ * bound applies to the whole capture — a stalled logcat is destroyed at the deadline and its child never outlives the
+ * capture — keeping a stuck capture from tying up the IO thread indefinitely.
  */
 actual fun captureAppLogcat(): String {
     val pid = android.os.Process.myPid()
-    return try {
-        val process = ProcessBuilder(LogcatCapturePlan.argv(pid, LOGCAT_LINE_CAP)).redirectErrorStream(true).start()
-        val output = process.inputStream.bufferedReader().use { it.readText() }
-        if (!process.waitFor(LOGCAT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
+    return when (
+        val result = runBoundedLogcatCapture(LogcatCapturePlan.argv(pid, LOGCAT_LINE_CAP), LOGCAT_TIMEOUT_SECONDS)
+    ) {
+        is LogcatProcessResult.LaunchFailed -> {
+            Logger.e(result.error) { "Failed to capture logcat" }
+            "logcat capture failed: pid=$pid: ${result.error.message}"
+        }
+
+        is LogcatProcessResult.TimedOut -> {
             Logger.w { "Logcat capture for pid $pid outlived the $LOGCAT_TIMEOUT_SECONDS s wait" }
-            LogcatCapturePlan.timedOutCaptureExport(pid, LOGCAT_TIMEOUT_SECONDS, output)
-        } else {
-            when (val outcome = LogcatCapturePlan.classify(exitCode = process.exitValue(), output = output)) {
+            LogcatCapturePlan.timedOutCaptureExport(pid, LOGCAT_TIMEOUT_SECONDS, result.output)
+        }
+
+        is LogcatProcessResult.Incomplete -> {
+            Logger.w { "Logcat capture for pid $pid ended with a drain past its grace" }
+            LogcatCapturePlan.incompleteCaptureExport(pid, result.output)
+        }
+
+        is LogcatProcessResult.Finished ->
+            when (val outcome = LogcatCapturePlan.classify(exitCode = result.exitCode, output = result.output)) {
                 is LogcatCaptureOutcome.Ok -> outcome.output
 
                 LogcatCaptureOutcome.Empty -> {
@@ -53,10 +64,6 @@ actual fun captureAppLogcat(): String {
                     LogcatCapturePlan.failedCaptureExport(pid, outcome.exitCode, outcome.output)
                 }
             }
-        }
-    } catch (e: java.io.IOException) {
-        Logger.e(e) { "Failed to capture logcat" }
-        "logcat capture failed: pid=$pid: ${e.message}"
     }
 }
 

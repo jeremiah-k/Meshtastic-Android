@@ -87,6 +87,20 @@ internal object LogcatCapturePlan {
     fun timedOutCaptureMarker(pid: Int, timeoutSeconds: Long): String =
         "$MARKER_PREFIX pid=$pid: logcat did not finish within ${timeoutSeconds}s and was terminated"
 
+    /** Loud single-line marker exported in place of a capture whose reader did not finish draining the stream. */
+    fun incompleteCaptureMarker(pid: Int): String =
+        "$MARKER_PREFIX pid=$pid: the capture's reader did not finish; the entries below may be truncated"
+
+    /**
+     * The incomplete capture's export text: the loud marker line first, then the merged stream verbatim — the entries
+     * collected before the grace ran out are the incident's evidence and keep their place in the export instead of
+     * vanishing behind the marker or exporting as a clean capture.
+     */
+    fun incompleteCaptureExport(pid: Int, output: String): String {
+        val marker = incompleteCaptureMarker(pid)
+        return if (output.isBlank()) marker else "$marker\n$output"
+    }
+
     /**
      * The failed capture's export text: the loud marker line first, then the merged stream verbatim — a capture that
      * exited nonzero after producing entries keeps them for diagnosis instead of exporting as a bare marker.
