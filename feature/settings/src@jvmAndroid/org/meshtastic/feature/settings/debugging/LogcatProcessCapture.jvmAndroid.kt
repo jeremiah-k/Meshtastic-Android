@@ -20,7 +20,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-/** Grace given to the reader thread to observe the closed pipe after the process ends or is destroyed. */
+/** Floor for the grace given to the reader thread to observe the closed pipe after the process ends or is destroyed. */
 private const val DRAIN_GRACE_MILLIS = 1_000L
 
 /** Grace given to a forcibly destroyed child to exit before the capture hands back its result. */
@@ -54,6 +54,14 @@ internal fun runBoundedLogcatCapture(argv: List<String>, timeoutSeconds: Long): 
  * capture is reported as [LogcatProcessResult.Finished] with its full output.
  */
 internal fun runBoundedLogcatCapture(process: Process, timeoutSeconds: Long): LogcatProcessResult {
+    val deadlineMillis = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(timeoutSeconds)
+
+    // The reader's grace is the capture's remaining budget with [DRAIN_GRACE_MILLIS] as the floor, not a fixed short
+    // constant: under load (a starved CI runner) a fixed grace raced the reader thread's start and read loop and
+    // silently dropped a finished capture's output. The remaining budget keeps the whole capture bounded by its
+    // deadline plus that floor.
+    fun drainGraceMillis(): Long = maxOf(DRAIN_GRACE_MILLIS, deadlineMillis - System.currentTimeMillis())
+
     // StringBuffer, not StringBuilder: the reader thread appends while the caller may snapshot after the drain grace
     // expires.
     val output = StringBuffer()
@@ -83,11 +91,14 @@ internal fun runBoundedLogcatCapture(process: Process, timeoutSeconds: Long): Lo
                 // Finished with its full output, not TimedOut. A live child restores the caller's interrupt flag
                 // right away so the stand-down's bounded waits end immediately; an exited child defers the restore
                 // until the grace join below has run — a set flag would end the join immediately and drop the
-                // output's tail.
+                // output's tail. A flag set before the wait (a caller interrupt that landed early, or a test's
+                // synthetic InterruptedException) is not consumed by the mechanism itself, so consume it here
+                // before the join regardless.
                 if (process.isAlive) {
                     Thread.currentThread().interrupt()
                     false
                 } else {
+                    Thread.interrupted()
                     true
                 }
             }
@@ -100,10 +111,10 @@ internal fun runBoundedLogcatCapture(process: Process, timeoutSeconds: Long): Lo
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
-            joinGracefully(drain, DRAIN_GRACE_MILLIS)
+            joinGracefully(drain, drainGraceMillis())
             return LogcatProcessResult.TimedOut(output.toString())
         }
-        joinGracefully(drain, DRAIN_GRACE_MILLIS)
+        joinGracefully(drain, drainGraceMillis())
         if (interrupted) {
             Thread.currentThread().interrupt()
         }

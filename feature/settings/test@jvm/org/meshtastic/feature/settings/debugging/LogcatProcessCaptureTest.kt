@@ -21,6 +21,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.lang.ProcessBuilder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -109,11 +110,63 @@ class LogcatProcessCaptureTest {
     }
 
     @Test
+    fun `a reader finishing within the capture budget keeps its output even when it starts late`() {
+        val process = DelayedStreamProcess("late-entry\n", delayMillis = 2_000)
+
+        val result = runBoundedLogcatCapture(process, 10) as LogcatProcessResult.Finished
+
+        assertEquals(0, result.exitCode)
+        assertTrue(
+            "late-entry" in result.output,
+            "the drain grace must cover a reader that finishes within the capture's budget",
+        )
+    }
+
+    @Test
     fun `an unstartable command reports a launch failure`() {
         val result = runBoundedLogcatCapture(listOf("logcat-not-on-path-xyz"), 10)
 
         assertTrue(result is LogcatProcessResult.LaunchFailed)
     }
+}
+
+/** Stream whose first read blocks for [delayMillis] before releasing the content and EOF. */
+private class DelayedInputStream(
+    private val content: ByteArrayInputStream,
+    private val delayMillis: Long,
+) : InputStream() {
+
+    private val firstRead = AtomicBoolean(true)
+
+    override fun read(): Int {
+        if (firstRead.compareAndSet(true, false)) Thread.sleep(delayMillis)
+        return content.read()
+    }
+}
+
+/**
+ * A child whose reader thread starts late: the stream's first read blocks for [delayMillis] before the content and
+ * EOF arrive. The fixed one-second drain grace this test replaced raced such a reader under CI load and silently
+ * dropped a finished capture's output; the grace must cover the reader for the capture's remaining budget.
+ */
+private class DelayedStreamProcess(outputText: String, private val delayMillis: Long) : Process() {
+    private val stream = DelayedInputStream(ByteArrayInputStream(outputText.toByteArray()), delayMillis)
+
+    override fun getInputStream(): InputStream = stream
+
+    override fun isAlive(): Boolean = false
+
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = true
+
+    override fun waitFor(): Int = 0
+
+    override fun exitValue(): Int = 0
+
+    override fun destroy() {}
+
+    override fun getOutputStream(): OutputStream = error("unused by the capture")
+
+    override fun getErrorStream(): InputStream = error("unused by the capture")
 }
 
 /**
