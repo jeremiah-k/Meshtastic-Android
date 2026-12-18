@@ -31,10 +31,40 @@ class LogcatTest {
         """
             .trimIndent()
 
+    private val threadtimeSample =
+        """
+        12-13 10:00:00.123  4321  4321 D NodeDb: debug line
+        12-13 10:00:00.124  4321  4321 E Mesh: error line
+        12-13 10:00:00.125  4321  4321 W Radio: warn line
+            at continuation.frame(File.kt:1)
+        """
+            .trimIndent()
+
     @Test
     fun `logcatLineLevel reads the priority letter`() {
         assertEquals('D', logcatLineLevel("01-02 03:04:05.678 D/Tag(  123): hi"))
         assertNull(logcatLineLevel("    at continuation.frame(File.kt:1)"))
+    }
+
+    @Test
+    fun `logcatLineLevel reads the threadtime priority column`() {
+        assertEquals('D', logcatLineLevel("12-13 10:00:00.123  4321  4321 D NodeDb: hello"))
+        assertEquals('E', logcatLineLevel("12-13 10:00:00.124  4321  4321 E Mesh: boom"))
+        assertNull(logcatLineLevel("    at continuation.frame(File.kt:1)"))
+    }
+
+    @Test
+    fun `filterLogcat levels work on threadtime captures`() {
+        assertEquals(4, filterLogcat(threadtimeSample, LogLevel.entries.toSet(), "").size)
+
+        val noDebug = filterLogcat(threadtimeSample, LogLevel.entries.toSet() - LogLevel.DEBUG, "")
+        assertEquals(3, noDebug.size)
+        assertEquals(1, filterLogcat(threadtimeSample, LogLevel.entries.toSet(), "ERROR LINE").size)
+    }
+
+    @Test
+    fun `threadtime columns tolerate the padding logcat inserts`() {
+        assertEquals('D', logcatLineLevel("12-13 10:00:00.123  4321  4321  D NodeDb: two spaces before the letter"))
     }
 
     @Test
