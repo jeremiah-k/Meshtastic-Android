@@ -30,6 +30,9 @@ class FakeDatabaseManager :
     private val _cacheLimit = mutableStateFlow(DEFAULT_CACHE_LIMIT)
     override val cacheLimit: StateFlow<Int> = _cacheLimit
 
+    private val _readyAddress = mutableStateFlow<String?>(null)
+    override val readyAddress: StateFlow<String?> = _readyAddress
+
     var lastSwitchedAddress: String? = null
     var lastAssociatedAddress: String? = null
     var lastAssociatedNode: Int? = null
@@ -58,6 +61,7 @@ class FakeDatabaseManager :
     init {
         registerResetAction {
             _cacheLimit.value = DEFAULT_CACHE_LIMIT
+            _readyAddress.value = null
             lastSwitchedAddress = null
             lastAssociatedAddress = null
             lastAssociatedNode = null
@@ -76,10 +80,17 @@ class FakeDatabaseManager :
         _cacheLimit.value = limit.coerceIn(MIN_CACHE_LIMIT, MAX_CACHE_LIMIT)
     }
 
+    /** Test hook: sets the successfully activated address without recording a switch. */
+    fun setReadyAddress(address: String?) {
+        _readyAddress.value = address
+    }
+
     override suspend fun switchActiveDatabase(address: String?) {
+        _readyAddress.value = null
         switchedAddresses += address
         onSwitchActiveDatabase(address)
         lastSwitchedAddress = address
+        _readyAddress.value = address
     }
 
     override suspend fun associateDevice(
