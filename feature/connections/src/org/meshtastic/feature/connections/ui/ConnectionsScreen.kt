@@ -68,6 +68,7 @@ import dev.zacsweers.metrox.viewmodel.metroViewModel
 import org.jetbrains.compose.resources.ResourceEnvironment
 import org.jetbrains.compose.resources.rememberResourceEnvironment
 import org.jetbrains.compose.resources.stringResource
+import org.meshtastic.core.model.DeviceAddress
 import org.meshtastic.core.model.DeviceType
 import org.meshtastic.core.model.FirmwareUpdateDestination
 import org.meshtastic.core.model.FirmwareUpdateNotice
@@ -162,9 +163,11 @@ import org.meshtastic.feature.connections.ui.components.CurrentlyConnectedInfo
 import org.meshtastic.feature.connections.ui.components.CurrentlyConnectedText
 import org.meshtastic.feature.connections.ui.components.DeviceList
 import org.meshtastic.feature.connections.ui.components.EventFirmwareCard
+import org.meshtastic.feature.connections.ui.components.LinkActivation
 import org.meshtastic.feature.connections.ui.components.LiveUpdateSection
 import org.meshtastic.feature.connections.ui.components.TransportSelector
 import org.meshtastic.feature.connections.ui.components.TransportUnsupportedCard
+import org.meshtastic.feature.connections.ui.components.activationFor
 import org.meshtastic.feature.connections.ui.components.loraSummary
 import org.meshtastic.feature.connections.ui.components.rememberConnectLabel
 import org.meshtastic.proto.Config
@@ -291,6 +294,7 @@ fun ConnectionsScreen(
     val selectedDevice by scanModel.selectedNotNullFlow.collectAsStateWithLifecycle()
     val persistedDeviceName by scanModel.persistedDeviceName.collectAsStateWithLifecycle()
     val pendingRecovery by scanModel.pendingRecovery.collectAsStateWithLifecycle()
+    val linkAdmission by scanModel.linkAdmission.collectAsStateWithLifecycle()
 
     val bleDevices by scanModel.bleDevicesForUi.collectAsStateWithLifecycle()
     val discoveredTcpDevices by scanModel.discoveredTcpDevicesForUi.collectAsStateWithLifecycle()
@@ -380,6 +384,7 @@ fun ConnectionsScreen(
     // Adapter-state, distinct from permission state: a permission can be granted while Bluetooth is off or the device
     // is off Wi-Fi. Detected separately so the UI can route to the adapter's settings rather than re-prompting.
     val bluetoothDisabled = isBluetoothDisabled()
+    val linkActivation = linkAdmission.activationFor(selectedDevice, bluetoothDisabled)
     val wifiUnavailable = isWifiUnavailable()
     val openBluetoothSettings = rememberOpenBluetoothSettings()
     val openWifiSettings = rememberOpenWifiSettings()
@@ -608,8 +613,9 @@ fun ConnectionsScreen(
                                     virtualDevices = virtualDevices,
                                     connectionState = connectionState,
                                     restartExpected = restartExpected,
+                                    linkActivation = linkActivation,
                                     onClickDisconnect = { scanModel.disconnect() },
-                                    onClickConnect = { scanModel.connect() },
+                                    onClickConnect = scanModel::connect,
                                 )
 
                             else -> NoDeviceContent()
@@ -1059,8 +1065,9 @@ private fun ConnectingDeviceContent(
     virtualDevices: List<DeviceListEntry>,
     connectionState: ConnectionState,
     restartExpected: Boolean,
+    linkActivation: LinkActivation,
     onClickDisconnect: () -> Unit,
-    onClickConnect: () -> Unit,
+    onClickConnect: (String) -> Unit,
 ) {
     val selectedEntry =
         bleDevices.find { it.fullAddress == selectedDevice }
@@ -1077,11 +1084,13 @@ private fun ConnectingDeviceContent(
     ConnectingDeviceInfo(
         deviceName = name,
         deviceAddress = address,
+        selectionKey = selectedDevice,
         connectionState = connectionState,
         restartExpected = restartExpected,
-        isBluetooth = DeviceType.fromAddress(selectedDevice) == DeviceType.BLE,
+        linkActivation = linkActivation,
+        isBluetooth = DeviceAddress.parse(selectedDevice)?.interfaceId == InterfaceId.BLUETOOTH,
         onClickDisconnect = onClickDisconnect,
-        onClickConnect = onClickConnect,
+        onClickConnect = { onClickConnect(selectedDevice) },
     )
 }
 

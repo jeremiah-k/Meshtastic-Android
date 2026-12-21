@@ -34,8 +34,10 @@ import kotlinx.coroutines.withContext
 import org.meshtastic.core.model.DeviceType
 import org.meshtastic.core.model.InterfaceId
 import org.meshtastic.core.model.MeshActivity
+import org.meshtastic.core.repository.LinkAdmissionState
 import org.meshtastic.core.repository.RadioInterfaceService
 import org.meshtastic.core.repository.RadioSessionContext
+import org.meshtastic.core.repository.isReadyFor
 import org.meshtastic.proto.LockdownAuth
 import org.meshtastic.proto.MeshPacket
 import org.meshtastic.proto.MqttClientProxyMessage
@@ -58,6 +60,30 @@ class FakeRadioInterfaceService(val serviceScope: CoroutineScope = MainScope()) 
 
     override val currentDeviceAddressFlow: StateFlow<String?>
         field: MutableStateFlow<String?> = MutableStateFlow(null)
+
+    override val linkAdmission: StateFlow<LinkAdmissionState>
+        field: MutableStateFlow<LinkAdmissionState> = MutableStateFlow(LinkAdmissionState.Pending(null))
+
+    /** Test hook: sets link admission directly to exercise stale or mismatched states. */
+    fun setLinkAdmission(state: LinkAdmissionState) {
+        linkAdmission.value = state
+    }
+
+    override fun stopLinkAdmission() {
+        linkAdmission.value = LinkAdmissionState.Stopped
+    }
+
+    override fun beginLinkAdmission(address: String?) {
+        linkAdmission.value = LinkAdmissionState.Pending(address)
+    }
+
+    override fun completeLinkAdmission(address: String) {
+        linkAdmission.value = LinkAdmissionState.Ready(address)
+    }
+
+    override fun failLinkAdmission(address: String?) {
+        linkAdmission.value = LinkAdmissionState.Failed(address)
+    }
 
     override val sessionGeneration: StateFlow<Long>
         field: MutableStateFlow<Long> = MutableStateFlow(0L)
@@ -144,6 +170,21 @@ class FakeRadioInterfaceService(val serviceScope: CoroutineScope = MainScope()) 
         disconnectCount++
         onDisconnect()
         revokeActiveSession()
+    }
+
+    /** Number of [connectSelected] calls; every invocation counts, before the real service's selection check. */
+    var connectSelectedCalls: Int = 0
+        private set
+
+    /** Runs inside every [connectSelected] with the requested address, when set. */
+    var onConnectSelected: (suspend (String) -> Unit)? = null
+
+    override suspend fun connectSelected(expectedDeviceAddress: String) {
+        connectSelectedCalls++
+        onConnectSelected?.invoke(expectedDeviceAddress)
+        if (getDeviceAddress() == expectedDeviceAddress && linkAdmission.value.isReadyFor(expectedDeviceAddress)) {
+            connect()
+        }
     }
 
     override fun getDeviceAddress(): String? = currentDeviceAddressFlow.value

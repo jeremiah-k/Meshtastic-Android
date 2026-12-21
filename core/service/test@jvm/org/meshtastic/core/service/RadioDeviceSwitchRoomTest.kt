@@ -102,6 +102,7 @@ class RadioDeviceSwitchRoomTest {
         try {
             databases.switchActiveDatabase(FIRST_ADDRESS)
             val firstDatabase = databases.currentDb.value
+            radio.completeLinkAdmission(FIRST_ADDRESS)
             radio.connect()
             runCurrent()
             assertNotNull(links.opened.last().host.openSession())

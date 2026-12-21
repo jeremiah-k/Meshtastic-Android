@@ -25,6 +25,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.meshtastic.core.database.entity.MyNodeEntity
 import kotlin.test.AfterTest
@@ -341,6 +342,56 @@ class DatabaseManagerAssociationRecoveryTest : DatabaseManagerTestFixture() {
         assertNotNull(caught)
         assertEquals(original, manager.currentDb.value, "fallback source must never publish without marker proof")
         assertNull(manager.currentAddress.value)
+        assertNull(manager.readyAddress.value)
+    }
+
+    @Test
+    fun failedSwitchClearsPreviouslyReadyAddress() = runTest(testDispatcher) {
+        manager.switchActiveDatabase("addrA")
+        assertEquals("addrA", manager.readyAddress.value)
+        armableDs.edit {
+            it[stringPreferencesKey("pending_source_db_for:ADDRB")] = buildDbName("addrB")
+            it[stringPreferencesKey("pending_destination_db_for:ADDRB")] = buildDbName("addrA")
+        }
+        manager.markerVerification = { _, _ -> throw TestError("marker read failed") }
+
+        var caught: TestError? = null
+        try {
+            manager.switchActiveDatabase("addrB")
+        } catch (error: TestError) {
+            caught = error
+        }
+
+        assertNotNull(caught)
+        assertNull(manager.readyAddress.value)
+    }
+
+    @Test
+    fun closeDuringAdmittedSwitchDoesNotPublishReadyAddress() = runTest(testDispatcher) {
+        manager.switchActiveDatabase("addrA")
+        assertEquals("addrA", manager.readyAddress.value)
+        armableDs.edit {
+            it[stringPreferencesKey("pending_source_db_for:ADDRB")] = buildDbName("addrB")
+            it[stringPreferencesKey("pending_destination_db_for:ADDRB")] = buildDbName("addrA")
+        }
+        val verificationStarted = CompletableDeferred<Unit>()
+        val allowVerification = CompletableDeferred<Unit>()
+        manager.markerVerification = { _, _ ->
+            verificationStarted.complete(Unit)
+            allowVerification.await()
+            true
+        }
+        val switchJob = launch { manager.switchActiveDatabase("addrB") }
+        verificationStarted.await()
+        val closeJob = launch { manager.close() }
+        runCurrent()
+
+        assertNull(manager.readyAddress.value)
+        allowVerification.complete(Unit)
+        switchJob.join()
+        closeJob.join()
+
+        assertNull(manager.readyAddress.value)
     }
 
     /**

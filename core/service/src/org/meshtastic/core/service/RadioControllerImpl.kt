@@ -36,9 +36,11 @@ import kotlinx.coroutines.withContext
 import org.meshtastic.core.common.database.DatabaseManager
 import org.meshtastic.core.common.di.ServiceScope
 import org.meshtastic.core.common.state.RadioOperationLock
+import org.meshtastic.core.common.util.isValidDeviceAddress
 import org.meshtastic.core.repository.AdminController
 import org.meshtastic.core.repository.AdminEditScope
 import org.meshtastic.core.repository.ConnectionIdentity
+import org.meshtastic.core.repository.LinkAdmissionState
 import org.meshtastic.core.repository.MeshDataHandler
 import org.meshtastic.core.repository.MeshLocationManager
 import org.meshtastic.core.repository.MeshNotificationManager
@@ -59,6 +61,7 @@ import org.meshtastic.core.repository.RadioSessionContext
 import org.meshtastic.core.repository.ServiceRepository
 import org.meshtastic.core.repository.TracerouteHandler
 import org.meshtastic.core.repository.UiPrefs
+import org.meshtastic.core.repository.isReadyFor
 import org.meshtastic.core.repository.runInSession
 import org.meshtastic.proto.Channel
 import org.meshtastic.proto.ClientNotification
@@ -299,6 +302,24 @@ class RadioControllerImpl(
 
     // ── Device Address ──────────────────────────────────────────────────────
 
+    override suspend fun connectSelected(expectedDeviceAddress: String) {
+        deviceSwitchMutex.withLock {
+            if (radioInterfaceService.getDeviceAddress() != expectedDeviceAddress) return
+            val admission = radioInterfaceService.linkAdmission.value
+            if (admission != LinkAdmissionState.Stopped) {
+                if (
+                    admission.isReadyFor(expectedDeviceAddress) &&
+                    databaseManager.readyAddress.value == expectedDeviceAddress
+                ) {
+                    radioInterfaceService.connectSelected(expectedDeviceAddress)
+                }
+                return
+            }
+        }
+        // As on reselect, start the platform service outside the switch lock. Its cold start owns admission.
+        deviceAddressChangeHook.onDeviceAddressChanged()
+    }
+
     @Suppress("TooGenericExceptionCaught")
     override suspend fun setDeviceAddress(address: String) {
         deviceSwitchMutex.withLock {
@@ -322,14 +343,24 @@ class RadioControllerImpl(
                 // Revoke the old radio session before publishing a different database. Otherwise the old session
                 // can deliver one last frame after switchDevice() has moved currentDb, writing stale-session data into
                 // the new device's database.
+                val previousAdmission = radioInterfaceService.linkAdmission.value
                 radioInterfaceService.disconnect()
                 try {
                     switchDevice(address)
+                    if (isValidDeviceAddress(address)) {
+                        radioInterfaceService.completeLinkAdmission(address)
+                    } else {
+                        radioInterfaceService.beginLinkAdmission(null)
+                    }
                     check(radioInterfaceService.setDeviceAddress(address)) {
                         "Transport rejected the new device address"
                     }
                 } catch (failure: Exception) {
+                    restoreLinkAdmission(previousAdmission, previousAddress)
                     withContext(NonCancellable) { rollbackDeviceSwitch(previousAddress, failure) }
+                    if (radioInterfaceService.getDeviceAddress() != previousAddress) {
+                        radioInterfaceService.beginLinkAdmission(null)
+                    }
                     throw failure
                 }
             }
@@ -340,6 +371,23 @@ class RadioControllerImpl(
 
     override fun requestGattCacheInvalidationOnNextConnect() {
         radioInterfaceService.requestGattCacheInvalidationOnNextConnect()
+    }
+
+    /** Restores the admission state an abandoned switch left behind before its rollback reopens transport selection. */
+    private fun restoreLinkAdmission(previousAdmission: LinkAdmissionState, previousAddress: String?) {
+        when {
+            previousAdmission == LinkAdmissionState.Stopped -> radioInterfaceService.stopLinkAdmission()
+
+            previousAddress == null -> radioInterfaceService.beginLinkAdmission(null)
+
+            previousAdmission is LinkAdmissionState.Ready && previousAdmission.address == previousAddress ->
+                radioInterfaceService.completeLinkAdmission(previousAddress)
+
+            previousAdmission is LinkAdmissionState.Failed && previousAdmission.address == previousAddress ->
+                radioInterfaceService.failLinkAdmission(previousAddress)
+
+            else -> radioInterfaceService.beginLinkAdmission(previousAddress)
+        }
     }
 
     private suspend fun switchDevice(deviceAddr: String) {

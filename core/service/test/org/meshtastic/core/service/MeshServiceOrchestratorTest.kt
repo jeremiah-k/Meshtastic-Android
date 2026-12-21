@@ -20,6 +20,7 @@ import co.touchlab.kermit.Severity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
+import org.meshtastic.core.repository.LinkAdmissionState
 import org.meshtastic.core.testing.radio.FakeServiceRepository
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -179,8 +180,71 @@ class MeshServiceOrchestratorTest : MeshServiceOrchestratorTestFixture() {
         // redundant "switchDb"; assert only the first three to lock the order without
         // coupling to the redundant replay.
         assertEquals(listOf("switchDb", "loadCachedNodeDb", "connect"), events.take(3))
+        assertEquals(LinkAdmissionState.Ready("tcp:192.168.1.100"), radioInterfaceService.linkAdmission.value)
 
         orchestrator.stop()
+    }
+
+    @Test
+    fun testStartKeepsLinkAdmissionPendingAfterDatabaseSwitchUntilDisconnectFinishes() {
+        val disconnectStarted = CompletableDeferred<Unit>()
+        val releaseDisconnect = CompletableDeferred<Unit>()
+        val orchestrator = createOrchestrator()
+        radioInterfaceService.onDisconnect = {
+            disconnectStarted.complete(Unit)
+            releaseDisconnect.await()
+        }
+        orchestrator.stop()
+        assertTrue(disconnectStarted.isCompleted)
+        assertEquals(LinkAdmissionState.Stopped, radioInterfaceService.linkAdmission.value)
+
+        orchestrator.start()
+
+        assertTrue(DEFAULT_ADDRESS in databaseManager.switchedAddresses)
+        assertEquals(LinkAdmissionState.Pending(DEFAULT_ADDRESS), radioInterfaceService.linkAdmission.value)
+        assertEquals(0, radioInterfaceService.connectSelectedCalls)
+        assertEquals(0, radioInterfaceService.connectCount)
+
+        releaseDisconnect.complete(Unit)
+
+        assertEquals(LinkAdmissionState.Ready(DEFAULT_ADDRESS), radioInterfaceService.linkAdmission.value)
+        assertEquals(1, radioInterfaceService.connectCount)
+        orchestrator.stop()
+    }
+
+    @Test
+    fun testFailedStartupClosesLinkAdmission() {
+        databaseManager.onSwitchActiveDatabase = { throw IllegalStateException("database activation failed") }
+        val orchestrator = createOrchestrator()
+
+        orchestrator.start()
+
+        assertEquals(LinkAdmissionState.Failed(DEFAULT_ADDRESS), radioInterfaceService.linkAdmission.value)
+        assertEquals(0, radioInterfaceService.connectSelectedCalls)
+        assertEquals(0, radioInterfaceService.connectCount)
+        orchestrator.stop()
+    }
+
+    @Test
+    fun testStopDuringPausedStartupNeverPublishesAdmission() {
+        val switchStarted = CompletableDeferred<Unit>()
+        val releaseSwitch = CompletableDeferred<Unit>()
+        databaseManager.onSwitchActiveDatabase = {
+            switchStarted.complete(Unit)
+            releaseSwitch.await()
+        }
+        val orchestrator = createOrchestrator()
+
+        orchestrator.start()
+        assertTrue(switchStarted.isCompleted)
+        assertEquals(LinkAdmissionState.Pending(DEFAULT_ADDRESS), radioInterfaceService.linkAdmission.value)
+
+        orchestrator.stop()
+        assertEquals(LinkAdmissionState.Stopped, radioInterfaceService.linkAdmission.value)
+        releaseSwitch.complete(Unit)
+
+        assertEquals(LinkAdmissionState.Stopped, radioInterfaceService.linkAdmission.value)
+        assertEquals(0, radioInterfaceService.connectCount)
     }
 
     @Test

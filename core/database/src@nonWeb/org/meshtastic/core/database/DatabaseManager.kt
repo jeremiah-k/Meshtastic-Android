@@ -526,6 +526,9 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
     private val _currentAddress = MutableStateFlow<String?>(null)
     val currentAddress: StateFlow<String?> = _currentAddress
 
+    private val _readyAddress = MutableStateFlow<String?>(null)
+    override val readyAddress: StateFlow<String?> = _readyAddress
+
     /**
      * Name of the currently active database. Tracked explicitly rather than recomputed from the address, because
      * cross-transport aliasing ([associateDevice]) decouples the two: a secondary transport's address maps to the DB
@@ -846,7 +849,9 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
 
     /** Switch active database to the one associated with [address]. Serialized via mutex. */
     override suspend fun switchActiveDatabase(address: String?) = withManagerOperation {
+        _readyAddress.value = null
         mutex.withLock {
+            _readyAddress.value = null
             checkOpen()
             cleanupPersistedRetirementsAtStartup()
             val dbName = resolveDbName(address, canReclaimRecoveredSource = !hasOpenedDeviceDatabase)
@@ -858,6 +863,9 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
             // resolveDbName() may repair a committed pending route to a different destination for the same address.
             if (_currentAddress.value == address && currentDbName == dbName) {
                 markLastUsed(dbName)
+                writerTrackerMutex.withLock {
+                    if (lifecycleState == LifecycleState.OPEN) _readyAddress.value = address
+                }
                 return@withLock
             }
 
@@ -872,6 +880,7 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
             writerTrackerMutex.withLock {
                 _currentDb.value = db
                 currentDbName = dbName
+                if (lifecycleState == LifecycleState.OPEN) _readyAddress.value = address
             }
             _currentAddress.value = address
             markLastUsed(dbName)
@@ -2185,6 +2194,7 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
                     LifecycleState.CLOSING,
                     -> {
                         lifecycleState = LifecycleState.CLOSING
+                        _readyAddress.value = null
                         operationsDrain =
                             if (activeManagerOperations.isNotEmpty()) {
                                 CompletableDeferred<Unit>().also { managerOperationDrain = it }
