@@ -432,6 +432,20 @@ class SharedRadioInterfaceServiceTest {
     }
 
     @Test
+    fun `connect replaces a client left Disconnected after its attempt ended`() = runTest(testDispatcher) {
+        val service = service()
+        service.connect()
+        val stopped = links.opened.single()
+        stopped.connection.value = ConnectionState.Disconnected
+
+        service.connect()
+
+        assertTrue(stopped.closed)
+        assertEquals(2, links.opened.size)
+        assertEquals(1, links.opened.last().connects)
+    }
+
+    @Test
     fun `a link whose snapshot was not installed closes and leaves the connection failed`() = runTest(testDispatcher) {
         // Regression: a failed install left the client connected and the app short of Connected with no way on.
         val (service, link) = connectedService(TCP)
