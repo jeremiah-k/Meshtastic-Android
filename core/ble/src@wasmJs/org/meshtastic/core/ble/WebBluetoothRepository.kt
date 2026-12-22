@@ -42,6 +42,11 @@ class WebBluetoothRepository : BluetoothRepository {
     private val _state = MutableStateFlow(BluetoothState())
     override val state: StateFlow<BluetoothState> = _state
 
+    init {
+        // Initialization only: the browser's availability at construction, from the same probe refreshState() re-reads.
+        refreshState()
+    }
+
     override fun refreshState() {
         val available = isWebBluetoothExposed()
         _state.value = BluetoothState(hasPermissions = available, enabled = available, bondedDevices = emptyList())
