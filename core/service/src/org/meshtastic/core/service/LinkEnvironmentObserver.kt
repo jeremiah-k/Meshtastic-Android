@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.withIndex
 import org.meshtastic.core.ble.BluetoothRepository
 import org.meshtastic.core.common.di.PROCESS_LIFECYCLE
 import org.meshtastic.core.common.state.RadioOperation
@@ -55,23 +56,30 @@ class LinkEnvironmentObserver(
     private val started = atomic(false)
 
     /**
-     * Starts once. [onRecovered] runs when Bluetooth, the network or the selected USB device comes back;
-     * [onTransportSuppressed] runs with true when a firmware-maintenance operation takes the port and false when it
-     * ends.
+     * Starts once. [onBluetoothRestored] runs with true when the Bluetooth adapter turns on, which ends a client's
+     * backoff or starts its connect over, and with false for the adapter's state at start, which is not a return from
+     * off but can still find a link held moments earlier; [onRecovered] runs when the network or the selected USB
+     * device comes back, which ends a backoff early; [onTransportSuppressed] runs with true when a firmware-maintenance
+     * operation takes the port and false when it ends.
      */
     fun start(
         selectedAddress: Flow<String?>,
         onRecovered: () -> Unit,
+        onBluetoothRestored: suspend (returnedFromOff: Boolean) -> Unit,
         onTransportSuppressed: suspend (Boolean) -> Unit,
     ) {
         if (!started.compareAndSet(expect = false, update = true)) return
 
-        // The client waits for Bluetooth, a network or the USB device by itself; these end a backoff early.
+        // A client waits for a network or the USB device by itself. A Bluetooth client asked to connect while the
+        // adapter was off has nothing scheduled, so the adapter's return is the supervisor's to handle. The first
+        // value is the adapter's state at start, not a return from off; it is counted on the unfiltered stream so an
+        // adapter that was off at start still reports its first on as a return.
         bluetoothRepository.state
             .map { it.enabled }
             .distinctUntilChanged()
-            .filter { it }
-            .onEach { onRecovered() }
+            .withIndex()
+            .filter { it.value }
+            .onEach { (index, _) -> onBluetoothRestored(index > 0) }
             .catch { Logger.e(it) { "bluetoothRepository.state flow crashed" } }
             .launchIn(processLifecycle.coroutineScope)
 

@@ -105,6 +105,7 @@ class SharedRadioInterfaceServiceTest {
         if (prefs === radioPrefs) radioPrefs.setDevAddr(address)
         return SharedRadioInterfaceService(
             dispatchers = dispatchers,
+            bluetoothRepository = bluetoothRepository,
             environment =
             LinkEnvironmentObserver(
                 bluetoothRepository = bluetoothRepository,
@@ -418,6 +419,72 @@ class SharedRadioInterfaceServiceTest {
         }
 
     @Test
+    fun `connect holds the link while Bluetooth is off and opens it once the adapter is on`() =
+        runTest(testDispatcher) {
+            bluetoothRepository.setBluetoothEnabled(false)
+
+            service().connect()
+
+            assertTrue(links.opened.isEmpty())
+            assertIs<ConnectionState.Disconnected>(serviceRepository.connectionState.value)
+
+            bluetoothRepository.setBluetoothEnabled(true)
+
+            assertEquals(1, links.opened.single().connects)
+        }
+
+    @Test
+    fun `a link that is not Bluetooth opens while the adapter is off`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+
+        service(TCP).connect()
+
+        assertEquals(1, links.opened.single().connects)
+    }
+
+    @Test
+    fun `Bluetooth coming back starts over a client parked in a fresh connect`() = runTest(testDispatcher) {
+        val service = service()
+        service.connect()
+        val parked = links.opened.single()
+        parked.retryEndsBackoff = false
+
+        bluetoothRepository.setBluetoothEnabled(false)
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertTrue(parked.closed)
+        assertEquals(2, links.opened.size)
+        assertEquals(1, links.opened.last().connects)
+    }
+
+    @Test
+    fun `Bluetooth coming back leaves a link that is not Bluetooth alone`() = runTest(testDispatcher) {
+        val service = service(TCP)
+        service.connect()
+        val link = links.opened.single()
+        link.retryEndsBackoff = false
+        // The network observer's first read also nudges the client, so count from here.
+        val before = link.retries
+
+        bluetoothRepository.setBluetoothEnabled(false)
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertFalse(link.closed)
+        assertEquals(1, links.opened.size)
+        assertEquals(before + 1, link.retries)
+    }
+
+    @Test
+    fun `connecting with Bluetooth already on opens one link`() = runTest(testDispatcher) {
+        // The observer's first read of an enabled adapter is not a return from off; it starts nothing over.
+        links.retryEndsBackoff = false
+
+        service().connect()
+
+        assertEquals(1, links.opened.size)
+    }
+
+    @Test
     fun `connect replaces a client that stopped trying`() = runTest(testDispatcher) {
         val service = service()
         service.connect()
@@ -480,6 +547,51 @@ class SharedRadioInterfaceServiceTest {
         service.disconnect()
 
         assertEquals(ConnectionState.Disconnected, serviceRepository.connectionState.value)
+    }
+
+    @Test
+    fun `a connect held for the adapter clears a stale failed state`() = runTest(testDispatcher) {
+        // A held connect is idle, not the failure the last attempt that never opened a link left behind.
+        links.unopenable += BLE
+        val service = service()
+
+        service.connect()
+
+        assertIs<ConnectionState.Failed>(serviceRepository.connectionState.value)
+        links.unopenable.clear()
+
+        bluetoothRepository.setBluetoothEnabled(false)
+        service.connect()
+
+        assertEquals(ConnectionState.Disconnected, serviceRepository.connectionState.value)
+
+        bluetoothRepository.setBluetoothEnabled(true)
+        assertEquals(1, links.opened.size, "the held connect opens once the adapter is back")
+        assertEquals(1, links.opened.single().connects)
+    }
+
+    @Test
+    fun `a connect held by maintenance clears a stale failed state`() = runTest(testDispatcher) {
+        // A held connect is idle; neither the hold's own branch nor the environment observer leaves Failed showing.
+        links.unopenable += TCP
+        val service = service(TCP)
+
+        service.connect()
+
+        assertIs<ConnectionState.Failed>(serviceRepository.connectionState.value)
+        links.unopenable.clear()
+
+        val lease = radioOperationLock.acquire(RadioOperation.FirmwareMaintenance)
+        assertEquals(ConnectionState.Disconnected, serviceRepository.connectionState.value)
+
+        service.connect()
+
+        assertEquals(ConnectionState.Disconnected, serviceRepository.connectionState.value)
+        assertTrue(links.opened.isEmpty(), "nothing opens while the port is held")
+
+        radioOperationLock.release(lease)
+        assertEquals(1, links.opened.size)
+        assertEquals(1, links.opened.single().connects)
     }
 
     @Test

@@ -54,6 +54,9 @@ internal class FakeLink(val address: String, clientScope: CoroutineScope? = null
     var connects = 0
     var disconnects = 0
     var retries = 0
+
+    /** Whether [retryNow] reports a backoff wait it ended; a fresh connect has none to end. */
+    var retryEndsBackoff = true
     var gattRefreshes = 0
     var closed = false
     lateinit var host: RadioSessionHost
@@ -70,7 +73,7 @@ internal class FakeLink(val address: String, clientScope: CoroutineScope? = null
 
     override fun retryNow(): Boolean {
         retries++
-        return true
+        return retryEndsBackoff
     }
 
     override suspend fun run(host: RadioSessionHost) {
@@ -109,8 +112,14 @@ internal class FakeLinks : RadioLinks {
     /** When set, opened links carry a client that completes the handshake on this scope. */
     var handshakeScope: CoroutineScope? = null
 
+    /** What opened links report from [FakeLink.retryNow]; a test sets it before opening. */
+    var retryEndsBackoff = true
+
     override fun open(address: String, scope: CoroutineScope): RadioLink {
         check(address !in unopenable) { "No link can be built for this address" }
-        return FakeLink(address, handshakeScope).also(opened::add)
+        return FakeLink(address, handshakeScope).also {
+            it.retryEndsBackoff = retryEndsBackoff
+            opened.add(it)
+        }
     }
 }

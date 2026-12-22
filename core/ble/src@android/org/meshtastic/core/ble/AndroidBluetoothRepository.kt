@@ -20,7 +20,10 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -31,11 +34,22 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Named
 import dev.zacsweers.metro.SingleIn
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.meshtastic.core.common.di.PROCESS_LIFECYCLE
 import org.meshtastic.core.common.hasBluetoothLe
 import org.meshtastic.core.di.CoroutineDispatchers
@@ -54,17 +68,55 @@ class AndroidBluetoothRepository(
 
     override val isSupported: Boolean by lazy { context.hasBluetoothLe() }
 
-    private val _state = MutableStateFlow(BluetoothState(hasPermissions = hasBluetoothPermissions()))
+    // Read synchronously: a link decided right after construction must see the adapter as it is, not as it defaults.
+    private val _state =
+        MutableStateFlow(
+            BluetoothState(hasPermissions = hasBluetoothPermissions(), enabled = bluetoothAdapter?.isEnabled == true),
+        )
     override val state: StateFlow<BluetoothState> = _state.asStateFlow()
 
     private val deviceCache = mutableMapOf<String, MeshtasticBleDevice>()
+
+    /** One refresh at a time, so the adapter read, the bonded-device cache and the publication stay ordered. */
+    private val refreshMutex = Mutex()
 
     private val bondEvents =
         BondEventReceiver(AndroidBondBroadcasts(context), processLifecycle.coroutineScope + dispatchers.default)
 
     init {
         processLifecycle.coroutineScope.launch(dispatchers.default) { updateBluetoothState() }
+        adapterStateChanges()
+            .onEach {
+                // The adapter reads are synchronous binder calls; keep them off the lifecycle scope's main loop.
+                withContext(dispatchers.default) { updateBluetoothState() }
+            }
+            .catch { Logger.e(it) { "Bluetooth adapter state flow crashed" } }
+            .launchIn(processLifecycle.coroutineScope)
     }
+
+    /**
+     * The adapter turning on or off, registered on the main loop and released with the process lifecycle. Registered
+     * not-exported: the adapter's state change is a protected system broadcast, which is still delivered to a
+     * not-exported receiver, and the flag keeps the platform's own lint check satisfied.
+     */
+    private fun adapterStateChanges(): Flow<Unit> = callbackFlow {
+        val receiver =
+            object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    trySend(Unit)
+                }
+            }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        // A change between construction and this registration would otherwise go unseen.
+        trySend(Unit)
+        awaitClose { context.unregisterReceiver(receiver) }
+    }
+        .flowOn(Dispatchers.Main)
 
     private fun hasBluetoothPermissions(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val hasConnect =
@@ -79,6 +131,10 @@ class AndroidBluetoothRepository(
         true
     }
 
+    /**
+     * Re-reads the adapter; the state flow follows each adapter broadcast on its own, so this is for a caller that
+     * changed something the adapter does not broadcast, such as a bond.
+     */
     override fun refreshState() {
         processLifecycle.coroutineScope.launch(dispatchers.default) { updateBluetoothState() }
     }
@@ -97,7 +153,7 @@ class AndroidBluetoothRepository(
         }
     }
 
-    internal suspend fun updateBluetoothState() {
+    internal suspend fun updateBluetoothState() = refreshMutex.withLock {
         val enabled = bluetoothAdapter?.isEnabled == true
         var hasPermissions = hasBluetoothPermissions()
         val bondedDevices =
