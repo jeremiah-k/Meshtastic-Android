@@ -323,11 +323,16 @@ class SharedRadioInterfaceService(
         // The pipeline cannot close the link it runs on, so the close runs beside it.
         override fun onSnapshotInstallFailed(session: RadioSessionContext) {
             processLifecycle.coroutineScope.launch {
-                linkMutex.withLock {
-                    if (activeLink.value !== active) return@withLock
+                withLinkLock {
+                    if (activeLink.value !== active) return@withLinkLock
                     ignoreExceptionSuspend { closeLinkLocked() }
+                    // A connect the environment now holds is idle, not the failure the closed link left showing.
                     idleState.value =
-                        ConnectionState.Failed(MeshtasticException.HandshakeTimeout(SNAPSHOT_INSTALL_STAGE))
+                        if (isConnectHeld()) {
+                            ConnectionState.Disconnected
+                        } else {
+                            ConnectionState.Failed(MeshtasticException.HandshakeTimeout(SNAPSHOT_INSTALL_STAGE))
+                        }
                     connectionErrorReasons.trySend(
                         TransportDisconnectReason.HandshakeRecoveryExhausted to active.address,
                     )
@@ -382,7 +387,7 @@ class SharedRadioInterfaceService(
      * link is opened and no transport [ConnectionState.Failed] is published; the support check here keeps the hold to a
      * platform that can report the adapter turning on.
      */
-    private fun bluetoothAdapterHoldsOff(address: String): Boolean =
+    private fun bluetoothAdapterHoldsOff(address: String?): Boolean =
         address.isBluetoothAddress && bluetoothRepository.isSupported && !bluetoothRepository.isAdapterEnabled()
 
     private fun openLink(address: String) {
@@ -488,17 +493,17 @@ class SharedRadioInterfaceService(
     private fun onBluetoothRestored(returnedFromOff: Boolean, readingSequence: Long) {
         val observed = activeLink.value
         processLifecycle.coroutineScope.launch {
-            linkMutex.withLock {
-                if (!bluetoothRepository.isAdapterEnabled()) return@withLock
+            withLinkLock {
+                if (!bluetoothRepository.isAdapterEnabled()) return@withLinkLock
                 val active = activeLink.value
                 if (active == null) {
                     if (connectionRequested && getBondedDeviceAddress().isBluetoothAddress) openLinkLocked()
-                    return@withLock
+                    return@withLinkLock
                 }
-                if (!returnedFromOff || observed !== active) return@withLock
+                if (!returnedFromOff || observed !== active) return@withLinkLock
                 // A reading published before this link opened is a delayed return from an older link, not a reason to
                 // start the healthy handshaking replacement over.
-                if (readingSequence > 0 && active.openedAtAdapterSequence >= readingSequence) return@withLock
+                if (readingSequence > 0 && active.openedAtAdapterSequence >= readingSequence) return@withLinkLock
                 val endedBackoff = active.link.retryNow()
                 if (
                     !endedBackoff &&
@@ -512,6 +517,73 @@ class SharedRadioInterfaceService(
         }
     }
 
+    /**
+     * Records the user's connect intent. Nothing is published here: the pending report is computed once per section, at
+     * exit, from the state the section settled — a connect that opened at once, or one that failed outright, was never
+     * held.
+     */
+    private fun setConnectRequested(requested: Boolean) {
+        connectionRequested = requested
+    }
+
+    /**
+     * Whether the requested connect is held by the environment for the selected radio: a ready admission, no open link,
+     * and either a firmware-maintenance suppression or the Bluetooth adapter off for a selected Bluetooth radio.
+     */
+    private fun isConnectHeld(): Boolean {
+        val address = getDeviceAddress()
+        return connectionRequested &&
+            linkAdmission.value.isReadyFor(address) &&
+            activeLink.value == null &&
+            (radioOperationLock.suppressesTransport || bluetoothAdapterHoldsOff(getBondedDeviceAddress()))
+    }
+
+    /**
+     * The adapter turned off after an earlier reading. A requested connect the adapter now holds opens by itself when
+     * it returns, so the card shows the hold instead of the stale failure the last attempt left behind. The event runs
+     * as a link section so it linearizes with disconnect, deselection, radio switches and link closes; the live checks
+     * in [isConnectHeld] and [publishConnectPending] revalidate a queued loss that lands after the adapter returned or
+     * the selection moved, and the loss itself opens no link and ends no backoff.
+     */
+    private fun onBluetoothLost() {
+        if (!connectionRequested || activeLink.value != null) return
+        processLifecycle.coroutineScope.launch {
+            withLinkLock {
+                if (idleState.value is ConnectionState.Failed && isConnectHeld()) {
+                    idleState.value = ConnectionState.Disconnected
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs [block] under the link mutex and publishes the hold once per section, at exit: a requested connect with no
+     * active link that the environment holds — a transport suppression, or the Bluetooth adapter being off for the
+     * selected radio — is one the service opens by itself when the environment allows, so the card shows it as in
+     * progress rather than stopped. The report requires ready link admission, so a stopped service or a selection still
+     * being prepared cannot carry a stale hold. Every transition the flag can follow happens inside a section, so one
+     * publication point sees each settled state, and the finally keeps a cancellation or failure from leaving a stale
+     * report.
+     */
+    private suspend inline fun withLinkLock(block: () -> Unit): Unit = linkMutex.withLock {
+        try {
+            block()
+        } finally {
+            synchronized(admissionLock) { publishConnectPending() }
+        }
+    }
+
+    /**
+     * Publishes the pending-connect report for the selected radio from the settled admission: a requested connect with
+     * no active link that the environment holds is reported only while link admission is ready for that radio. Every
+     * link section and every admission transition settles the report through this one point, under [admissionLock], so
+     * a transition that closes admission drops a held report at once and one that reopens admission re-arms the hold
+     * the state can carry. Callers hold [admissionLock].
+     */
+    private fun publishConnectPending() {
+        serviceStateWriter.setConnectPending(isConnectHeld())
+    }
+
     private fun initStateListeners() {
         environment.start(
             currentDeviceAddressFlow,
@@ -519,8 +591,9 @@ class SharedRadioInterfaceService(
             { returned, sequence ->
                 onBluetoothRestored(returned, sequence)
             },
+            onBluetoothLost = ::onBluetoothLost,
         ) { suppressed ->
-            linkMutex.withLock {
+            withLinkLock {
                 if (suppressed) {
                     ignoreExceptionSuspend { closeLinkLocked() }
                 } else if (connectionRequested) {
@@ -539,7 +612,7 @@ class SharedRadioInterfaceService(
             Logger.d { "No link while link admission is not ready" }
             return
         }
-        connectionRequested = true
+        setConnectRequested(true)
         val active = activeLink.value
         val state = active?.link?.connection?.value
         val stopped =
@@ -560,13 +633,13 @@ class SharedRadioInterfaceService(
 
     override fun connect() {
         processLifecycle.coroutineScope.launch {
-            linkMutex.withLock { connectLocked() }
+            withLinkLock { connectLocked() }
         }
         initStateListeners()
     }
 
     override suspend fun connectSelected(expectedDeviceAddress: String) {
-        linkMutex.withLock {
+        withLinkLock {
             // The tap may have been overtaken by a switch or a deselection, or link admission may still be pending
             // or failed: only a ready matching radio admits, and a stale request returns with no side effects at all.
             if (getDeviceAddress() != expectedDeviceAddress) return
@@ -577,25 +650,40 @@ class SharedRadioInterfaceService(
     }
 
     override fun stopLinkAdmission() {
-        synchronized(admissionLock) { _linkAdmission.value = LinkAdmissionState.Stopped }
+        synchronized(admissionLock) {
+            _linkAdmission.value = LinkAdmissionState.Stopped
+            publishConnectPending()
+        }
     }
 
     override fun beginLinkAdmission(address: String?) {
-        synchronized(admissionLock) { _linkAdmission.value = LinkAdmissionState.Pending(address) }
+        synchronized(admissionLock) {
+            // A stop wins over a late preparation: a stopped service is not reopened by a stale begin.
+            if (_linkAdmission.value == LinkAdmissionState.Stopped) return
+            _linkAdmission.value = LinkAdmissionState.Pending(address)
+            publishConnectPending()
+        }
     }
 
     override fun completeLinkAdmission(address: String) {
-        synchronized(admissionLock) { _linkAdmission.value = LinkAdmissionState.Ready(address) }
+        synchronized(admissionLock) {
+            _linkAdmission.value = LinkAdmissionState.Ready(address)
+            publishConnectPending()
+        }
     }
 
     override fun failLinkAdmission(address: String?) {
-        synchronized(admissionLock) { _linkAdmission.value = LinkAdmissionState.Failed(address) }
+        synchronized(admissionLock) {
+            _linkAdmission.value = LinkAdmissionState.Failed(address)
+            publishConnectPending()
+        }
     }
 
     override fun transitionLinkAdmission(expectedCurrent: LinkAdmissionState, next: LinkAdmissionState): Boolean =
         synchronized(admissionLock) {
             if (_linkAdmission.value != expectedCurrent) return false
             _linkAdmission.value = next
+            publishConnectPending()
             true
         }
 
@@ -605,6 +693,7 @@ class SharedRadioInterfaceService(
             null
         } else {
             _linkAdmission.value = next
+            publishConnectPending()
             current
         }
     }
@@ -620,13 +709,14 @@ class SharedRadioInterfaceService(
             false
         } else {
             _linkAdmission.value = LinkAdmissionState.Pending(address)
+            publishConnectPending()
             true
         }
     }
 
     override suspend fun disconnect() {
-        linkMutex.withLock {
-            connectionRequested = false
+        withLinkLock {
+            setConnectRequested(false)
             gattRefreshFor.value = null
             ignoreExceptionSuspend { closeLinkLocked() }
             synchronized(selectionLock) { stopGeneration++ }
@@ -639,7 +729,7 @@ class SharedRadioInterfaceService(
         // the request waited for the lock or during the link's refresh call overtook it, so the request is not stored;
         // a request made after the selection change or stop captures the newer generations and stands.
         val (selectionAtCall, stopAtCall) = synchronized(selectionLock) { selectionGeneration to stopGeneration }
-        linkMutex.withLock {
+        withLinkLock {
             val overtaken =
                 synchronized(selectionLock) {
                     selectionGeneration != selectionAtCall || stopGeneration != stopAtCall
@@ -711,11 +801,11 @@ class SharedRadioInterfaceService(
             }
         }
         processLifecycle.coroutineScope.launch {
-            linkMutex.withLock {
+            withLinkLock {
                 // A real address arms the connection once admission is ready for it, so environment observers cannot
                 // race the switch into a down state; a deselect clears admission and the request so nothing can bring
                 // back a radio the user put away.
-                connectionRequested = sanitized != null && linkAdmission.value.isReadyFor(sanitized)
+                setConnectRequested(sanitized != null && linkAdmission.value.isReadyFor(sanitized))
                 ignoreExceptionSuspend { closeLinkLocked() }
                 if (sanitized != null) openLinkLocked()
             }
