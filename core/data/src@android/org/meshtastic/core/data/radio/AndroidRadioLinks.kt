@@ -24,12 +24,14 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.withTimeoutOrNull
 import org.meshtastic.core.ble.BluetoothRepository
 import org.meshtastic.core.common.BuildConfigProvider
 import org.meshtastic.core.common.state.HiddenFeaturesUnlock
@@ -42,9 +44,12 @@ import org.meshtastic.core.repository.TransportDisconnectReason
 import org.meshtastic.sdk.MeshtasticException
 import org.meshtastic.sdk.TransportIdentity
 import org.meshtastic.sdk.TransportSpec
+import org.meshtastic.sdk.transport.ble.BleConstants
 import org.meshtastic.sdk.transport.ble.BleResilience
 import org.meshtastic.sdk.transport.ble.BleTransport
 import org.meshtastic.sdk.transport.serial.AndroidUsbSerialPorts
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /** Android's radio links: Bluetooth, TCP, WebSocket, USB serial and the demo radios. */
 @SingleIn(AppScope::class)
@@ -95,6 +100,11 @@ class AndroidRadioLinks(
                     refreshStaleGattCache = true,
                     refreshGattCacheAfterFailures = GATT_REFRESH_AFTER_FAILURES,
                 ),
+                builderAction = {
+                    onServicesDiscovered {
+                        holdForEncryption(ENCRYPTION_WARMUP_TIMEOUT) { read(BleConstants.FROMNUM) }
+                    }
+                },
             )
         return pipeline.link(
             identity = transport.identity,
@@ -176,6 +186,35 @@ class AndroidRadioLinks(
 
         fun isFirebaseTestLab(context: Context): Boolean =
             Settings.System.getString(context.contentResolver, "firebase.test.lab") == "true"
+    }
+}
+
+internal val ENCRYPTION_WARMUP_TIMEOUT: Duration = 120.seconds
+
+/**
+ * Reads the radio once discovery completes, so the SDK transport's Android tuning requests its high connection priority
+ * only after the read — an ordering nudge, not a proof that encryption has completed. The SDK transport requests that
+ * priority as soon as Kable's connect() returns, and Kable awaits the `onServicesDiscovered` action inside connect(),
+ * so a read there precedes the request. The read targets `fromnum`, a wake counter the transport never consumes, so it
+ * carries no data-loss risk; bonding and pairing stay with the transport's warmup read.
+ *
+ * Two bounds apply: this hold rides the app connect callback, which that path keeps to a 15/60 s bound, while the SDK's
+ * own post-connect warmup read genuinely carries the 120 s pairing window [ENCRYPTION_WARMUP_TIMEOUT] mirrors.
+ *
+ * Best-effort: a failed read logs and continues. [withTimeoutOrNull] makes the hold's own timeout a null return instead
+ * of an exception, so a cancellation reaching the catches below belongs to the caller or an outer timeout and is
+ * rethrown, never swallowed as a read failure.
+ */
+@Suppress("TooGenericExceptionCaught")
+internal suspend fun holdForEncryption(timeout: Duration, read: suspend () -> Unit) {
+    try {
+        if (withTimeoutOrNull(timeout) { read() } == null) {
+            Logger.w { "Encryption warmup read timed out after $timeout; continuing connect" }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Logger.w(e) { "Encryption warmup read failed; continuing connect" }
     }
 }
 
