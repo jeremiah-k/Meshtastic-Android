@@ -67,6 +67,7 @@ fun ConnectingDeviceInfo(
     modifier: Modifier = Modifier,
     restartExpected: Boolean = false,
     isBluetooth: Boolean = false,
+    connectPending: Boolean = false,
     onClickConnect: () -> Unit = {},
 ) {
     val waitingToRetry = (connectionState as? ConnectionState.Reconnecting)?.retryAt != null
@@ -87,6 +88,7 @@ fun ConnectingDeviceInfo(
                 restartExpected,
                 isBluetooth,
                 bleScanRequiresLocationServices,
+                connectPending,
             ),
         )
 

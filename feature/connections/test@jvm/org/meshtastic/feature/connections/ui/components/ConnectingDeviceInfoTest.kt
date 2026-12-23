@@ -31,6 +31,7 @@ import org.meshtastic.core.resources.connection_failed
 import org.meshtastic.core.resources.connection_failure_out_of_range
 import org.meshtastic.core.resources.connection_phase_connecting
 import org.meshtastic.core.resources.connection_stopped_retrying_select
+import org.meshtastic.core.resources.connection_waiting_to_resume
 import org.meshtastic.core.resources.disconnect
 import org.meshtastic.core.resources.getString
 import org.meshtastic.core.resources.node_restarting
@@ -174,6 +175,59 @@ class ConnectingDeviceInfoTest {
         onNodeWithText(getString(Res.string.node_restarting)).assertExists()
         onNodeWithText(getString(Res.string.connect)).assertDoesNotExist()
         onNodeWithText(getString(Res.string.stop_connecting)).assertExists()
+    }
+
+    @Test
+    fun `a held connect shows the waiting shape with Stop and never Connect`() = runComposeUiTest {
+        setContent {
+            MaterialTheme {
+                ConnectingDeviceInfo(
+                    deviceName = "Field radio",
+                    deviceAddress = "D6:46:B0:62:42:12",
+                    connectionState = ConnectionState.Disconnected,
+                    connectPending = true,
+                    onClickDisconnect = {},
+                )
+            }
+        }
+        waitForIdle()
+        mainClock.advanceTimeBy(500)
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_waiting_to_resume)).assertExists()
+        onNodeWithText(getString(Res.string.connect)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.connection_stopped_retrying_select)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.stop_connecting)).assertExists()
+    }
+
+    @Test
+    fun `a stop ends the wait and offers Connect once settled`() = runComposeUiTest {
+        var pending by mutableStateOf(true)
+        setContent {
+            MaterialTheme {
+                ConnectingDeviceInfo(
+                    deviceName = "Field radio",
+                    deviceAddress = "D6:46:B0:62:42:12",
+                    connectionState = ConnectionState.Disconnected,
+                    connectPending = pending,
+                    onClickDisconnect = {},
+                )
+            }
+        }
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_waiting_to_resume)).assertExists()
+        onNodeWithText(getString(Res.string.connect)).assertDoesNotExist()
+
+        pending = false
+        waitForIdle()
+        mainClock.advanceTimeBy(500)
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_waiting_to_resume)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.not_connected)).assertExists()
+        onNodeWithText(getString(Res.string.connect)).assertExists()
+        onNodeWithText(getString(Res.string.stop_connecting)).assertDoesNotExist()
     }
 
     @Test
