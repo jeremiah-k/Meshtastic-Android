@@ -23,17 +23,32 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 
 /** The framework side of [BondPlatform]: the real adapter, `createBond()` and bond broadcasts. */
+// API level at which `BluetoothDevice.createBond(transport)` became public (Android 17 / API 37).
+// Integer literal: Build.VERSION_CODES has no named constant for API 37 in the SDK we compile against.
+private const val CREATE_BOND_TRANSPORT_API = 37
+
 @SuppressLint("MissingPermission")
 internal class AndroidBondPlatform(private val context: Context, private val adapter: BluetoothAdapter) : BondPlatform {
 
     override fun bondState(address: String): BondState =
         adapter.getRemoteDevice(address.uppercase()).bondState.toBondState()
 
-    override fun createBond(address: String): Boolean = adapter.getRemoteDevice(address.uppercase()).createBond()
+    override fun createBond(address: String): Boolean {
+        val device = adapter.getRemoteDevice(address.uppercase())
+        // Automatic transport selection can pick BR/EDR for a cached dual-mode device even though the radio
+        // connection uses LE. The transport overload is public from API 37; older versions keep the public
+        // no-argument API instead of relying on hidden methods.
+        return if (Build.VERSION.SDK_INT >= CREATE_BOND_TRANSPORT_API) {
+            device.createBond(BluetoothDevice.TRANSPORT_LE)
+        } else {
+            device.createBond()
+        }
+    }
 
     override fun listenForBondChanges(listener: (BondStateChange) -> Unit): AutoCloseable {
         val receiver =
