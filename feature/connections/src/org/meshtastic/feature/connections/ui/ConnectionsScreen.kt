@@ -277,6 +277,7 @@ fun ConnectionsScreen(
 ) {
     val restartExpected by connectionsViewModel.restartExpected.collectAsStateWithLifecycle()
     val connectionState by connectionsViewModel.connectionState.collectAsStateWithLifecycle()
+    val connectPending by connectionsViewModel.connectPending.collectAsStateWithLifecycle()
     val ourNode by connectionsViewModel.ourNodeForDisplay.collectAsStateWithLifecycle()
     val firmwareUpdateNotice by connectionsViewModel.firmwareUpdateNotice.collectAsStateWithLifecycle()
     val regionUnset by connectionsViewModel.regionUnset.collectAsStateWithLifecycle()
@@ -608,6 +609,7 @@ fun ConnectionsScreen(
                                     virtualDevices = virtualDevices,
                                     connectionState = connectionState,
                                     restartExpected = restartExpected,
+                                    connectPending = connectPending,
                                     onClickDisconnect = { scanModel.disconnect() },
                                     onClickConnect = { scanModel.connect() },
                                 )
@@ -1059,6 +1061,7 @@ private fun ConnectingDeviceContent(
     virtualDevices: List<DeviceListEntry>,
     connectionState: ConnectionState,
     restartExpected: Boolean,
+    connectPending: Boolean,
     onClickDisconnect: () -> Unit,
     onClickConnect: () -> Unit,
 ) {
@@ -1079,6 +1082,7 @@ private fun ConnectingDeviceContent(
         deviceAddress = address,
         connectionState = connectionState,
         restartExpected = restartExpected,
+        connectPending = connectPending,
         isBluetooth = DeviceType.fromAddress(selectedDevice) == DeviceType.BLE,
         onClickDisconnect = onClickDisconnect,
         onClickConnect = onClickConnect,

@@ -264,6 +264,9 @@ class RadioControllerImpl(
     override val connectionState: StateFlow<ConnectionState>
         get() = serviceRepository.connectionState
 
+    override val connectPending: StateFlow<Boolean>
+        get() = serviceRepository.connectPending
+
     override val clientNotification: StateFlow<ClientNotification?>
         get() = serviceRepository.clientNotification
 
@@ -338,8 +341,8 @@ class RadioControllerImpl(
         deviceAddressChangeHook.onDeviceAddressChanged()
     }
 
-    override fun requestGattCacheInvalidationOnNextConnect() {
-        radioInterfaceService.requestGattCacheInvalidationOnNextConnect()
+    override suspend fun requestGattCacheInvalidationOnNextConnect(address: String) {
+        radioInterfaceService.requestGattCacheInvalidationOnNextConnect(address)
     }
 
     private suspend fun switchDevice(deviceAddr: String) {

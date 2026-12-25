@@ -67,6 +67,7 @@ fun ConnectingDeviceInfo(
     modifier: Modifier = Modifier,
     restartExpected: Boolean = false,
     isBluetooth: Boolean = false,
+    connectPending: Boolean = false,
     onClickConnect: () -> Unit = {},
 ) {
     val waitingToRetry = (connectionState as? ConnectionState.Reconnecting)?.retryAt != null
@@ -78,14 +79,25 @@ fun ConnectingDeviceInfo(
             }
         }
     val detail =
-        connectionState.toConnectionStatusDetail(now, restartExpected, isBluetooth, bleScanRequiresLocationServices)
+        rememberSettledStop(
+            connectionState = connectionState,
+            deviceAddress = deviceAddress,
+            detail =
+            connectionState.toConnectionStatusDetail(
+                now,
+                restartExpected,
+                isBluetooth,
+                bleScanRequiresLocationServices,
+                connectPending,
+            ),
+        )
 
-    // Only a session that is up, or asleep by design, is disconnected; anything still trying is stopped.
+    // A session that is up, asleep by design, or stopped trying is put away; only an attempt in progress is stopped.
     val disconnectLabel =
-        when (connectionState) {
-            ConnectionState.Connected,
-            is ConnectionState.DeviceSleeping,
-            -> stringResource(Res.string.disconnect)
+        when {
+            detail.canConnect ||
+                connectionState is ConnectionState.Connected ||
+                connectionState is ConnectionState.DeviceSleeping -> stringResource(Res.string.disconnect)
 
             else -> stringResource(Res.string.stop_connecting)
         }
@@ -149,6 +161,30 @@ fun ConnectingDeviceInfo(
 
 /** How long a phase must last before the card names it, so a fast connect does not flicker through every step. */
 private val PHASE_SETTLE_TIME = 400.milliseconds
+
+/**
+ * [detail] with a just-seen Disconnected shown as an attempt in progress. Selecting a radio updates the selection
+ * before its link reports Connecting, so offering Connect at once would flash the stopped card on every normal connect.
+ * Once Disconnected has held for [PHASE_SETTLE_TIME], it becomes the actionable stopped state.
+ */
+@Composable
+private fun rememberSettledStop(
+    connectionState: ConnectionState,
+    deviceAddress: String,
+    detail: ConnectionStatusDetail,
+): ConnectionStatusDetail {
+    val settles = connectionState is ConnectionState.Disconnected && detail.canConnect
+    var settled by remember(deviceAddress) { mutableStateOf(false) }
+    LaunchedEffect(connectionState, deviceAddress, settles) {
+        if (settles) {
+            delay(PHASE_SETTLE_TIME)
+            settled = true
+        } else {
+            settled = false
+        }
+    }
+    return if (settles && !settled) detail.copy(canConnect = false) else detail
+}
 
 /**
  * [phase] once it has held for [PHASE_SETTLE_TIME]; until then the phase shown before it. The first phase and the end

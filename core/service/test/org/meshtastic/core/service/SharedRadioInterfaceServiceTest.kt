@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -104,6 +105,7 @@ class SharedRadioInterfaceServiceTest {
         if (prefs === radioPrefs) radioPrefs.setDevAddr(address)
         return SharedRadioInterfaceService(
             dispatchers = dispatchers,
+            bluetoothRepository = bluetoothRepository,
             environment =
             LinkEnvironmentObserver(
                 bluetoothRepository = bluetoothRepository,
@@ -417,6 +419,172 @@ class SharedRadioInterfaceServiceTest {
         }
 
     @Test
+    fun `connect holds the link while Bluetooth is off and opens it once the adapter is on`() =
+        runTest(testDispatcher) {
+            bluetoothRepository.setBluetoothEnabled(false)
+
+            service().connect()
+
+            assertTrue(links.opened.isEmpty())
+            assertIs<ConnectionState.Disconnected>(serviceRepository.connectionState.value)
+
+            bluetoothRepository.setBluetoothEnabled(true)
+
+            assertEquals(1, links.opened.single().connects)
+        }
+
+    @Test
+    fun `a connect held for the adapter reports it will resume on its own`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+
+        service().connect()
+
+        assertTrue(links.opened.isEmpty())
+        assertIs<ConnectionState.Disconnected>(serviceRepository.connectionState.value)
+        assertTrue(serviceRepository.connectPending.value)
+
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertEquals(1, links.opened.single().connects)
+        assertFalse(serviceRepository.connectPending.value, "the hold ends once the link opens")
+    }
+
+    @Test
+    fun `a connect held by transport suppression reports it will resume on its own`() = runTest(testDispatcher) {
+        val service = service(SERIAL)
+        service.connect()
+        val link = links.opened.single()
+
+        val lease = radioOperationLock.acquire(RadioOperation.FirmwareMaintenance)
+
+        assertTrue(link.closed, "the maintenance flow owns the port")
+        assertIs<ConnectionState.Disconnected>(serviceRepository.connectionState.value)
+        assertTrue(serviceRepository.connectPending.value)
+
+        radioOperationLock.release(lease)
+
+        assertEquals(2, links.opened.size)
+        assertFalse(serviceRepository.connectPending.value, "the hold ends once the link opens")
+    }
+
+    @Test
+    fun `a stop clears the pending connect so the adapter's return opens nothing`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+
+        val service = service()
+        service.connect()
+        assertTrue(serviceRepository.connectPending.value)
+
+        service.disconnect()
+
+        assertFalse(serviceRepository.connectPending.value)
+
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertTrue(links.opened.isEmpty(), "a stopped connect stays stopped when the adapter returns")
+    }
+
+    @Test
+    fun `a connect that opens at once is never reported as held`() = runTest(testDispatcher) {
+        val service = service()
+        val observed = mutableListOf<Boolean>()
+        backgroundScope.launch { serviceRepository.connectPending.collect { observed += it } }
+
+        service.connect()
+
+        assertEquals(1, links.opened.single().connects)
+        assertFalse(serviceRepository.connectPending.value)
+        assertFalse(observed.any { it }, "an open-at-once connect is never held: observed $observed")
+    }
+
+    @Test
+    fun `a failed attempt is not reported as held`() = runTest(testDispatcher) {
+        links.unopenable += BLE
+        val service = service()
+        val observed = mutableListOf<Boolean>()
+        backgroundScope.launch { serviceRepository.connectPending.collect { observed += it } }
+
+        service.connect()
+
+        assertIs<ConnectionState.Failed>(serviceRepository.connectionState.value)
+        assertFalse(serviceRepository.connectPending.value)
+        assertFalse(observed.any { it }, "a failed attempt is never held: observed $observed")
+    }
+
+    @Test
+    fun `switching radios ends a hold instead of carrying it to the new radio`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+        val service = service()
+        val observed = mutableListOf<Boolean>()
+        backgroundScope.launch { serviceRepository.connectPending.collect { observed += it } }
+
+        service.connect()
+        assertTrue(serviceRepository.connectPending.value, "the adapter's hold is showing")
+
+        val truesAtSwitch = observed.count { it }
+        service.setDeviceAddress(TCP)
+
+        assertEquals(1, links.opened.single().connects)
+        assertFalse(serviceRepository.connectPending.value, "the new radio's link opened; the hold did not carry")
+        assertEquals(
+            truesAtSwitch,
+            observed.count { it },
+            "the switch settles the new radio's own state instead of re-reporting the old hold",
+        )
+    }
+
+    @Test
+    fun `a link that is not Bluetooth opens while the adapter is off`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+
+        service(TCP).connect()
+
+        assertEquals(1, links.opened.single().connects)
+    }
+
+    @Test
+    fun `Bluetooth coming back starts over a client parked in a fresh connect`() = runTest(testDispatcher) {
+        val service = service()
+        service.connect()
+        val parked = links.opened.single()
+        parked.retryEndsBackoff = false
+
+        bluetoothRepository.setBluetoothEnabled(false)
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertTrue(parked.closed)
+        assertEquals(2, links.opened.size)
+        assertEquals(1, links.opened.last().connects)
+    }
+
+    @Test
+    fun `Bluetooth coming back leaves a link that is not Bluetooth alone`() = runTest(testDispatcher) {
+        val service = service(TCP)
+        service.connect()
+        val link = links.opened.single()
+        link.retryEndsBackoff = false
+        // The network observer's first read also nudges the client, so count from here.
+        val before = link.retries
+
+        bluetoothRepository.setBluetoothEnabled(false)
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertFalse(link.closed)
+        assertEquals(1, links.opened.size)
+        assertEquals(before + 1, link.retries)
+    }
+
+    @Test
+    fun `connecting with Bluetooth already on opens one link`() = runTest(testDispatcher) {
+        // The observer's first read of an enabled adapter is not a return from off; it starts nothing over.
+        links.retryEndsBackoff = false
+
+        service().connect()
+
+        assertEquals(1, links.opened.size)
+    }
+
+    @Test
     fun `connect replaces a client that stopped trying`() = runTest(testDispatcher) {
         val service = service()
         service.connect()
@@ -426,6 +594,20 @@ class SharedRadioInterfaceServiceTest {
         service.connect()
 
         assertTrue(failed.closed)
+        assertEquals(2, links.opened.size)
+        assertEquals(1, links.opened.last().connects)
+    }
+
+    @Test
+    fun `connect replaces a client left Disconnected after its attempt ended`() = runTest(testDispatcher) {
+        val service = service()
+        service.connect()
+        val stopped = links.opened.single()
+        stopped.connection.value = ConnectionState.Disconnected
+
+        service.connect()
+
+        assertTrue(stopped.closed)
         assertEquals(2, links.opened.size)
         assertEquals(1, links.opened.last().connects)
     }
@@ -468,6 +650,51 @@ class SharedRadioInterfaceServiceTest {
     }
 
     @Test
+    fun `a connect held for the adapter clears a stale failed state`() = runTest(testDispatcher) {
+        // A held connect is idle, not the failure the last attempt that never opened a link left behind.
+        links.unopenable += BLE
+        val service = service()
+
+        service.connect()
+
+        assertIs<ConnectionState.Failed>(serviceRepository.connectionState.value)
+        links.unopenable.clear()
+
+        bluetoothRepository.setBluetoothEnabled(false)
+        service.connect()
+
+        assertEquals(ConnectionState.Disconnected, serviceRepository.connectionState.value)
+
+        bluetoothRepository.setBluetoothEnabled(true)
+        assertEquals(1, links.opened.size, "the held connect opens once the adapter is back")
+        assertEquals(1, links.opened.single().connects)
+    }
+
+    @Test
+    fun `a connect held by maintenance clears a stale failed state`() = runTest(testDispatcher) {
+        // A held connect is idle; neither the hold's own branch nor the environment observer leaves Failed showing.
+        links.unopenable += TCP
+        val service = service(TCP)
+
+        service.connect()
+
+        assertIs<ConnectionState.Failed>(serviceRepository.connectionState.value)
+        links.unopenable.clear()
+
+        val lease = radioOperationLock.acquire(RadioOperation.FirmwareMaintenance)
+        assertEquals(ConnectionState.Disconnected, serviceRepository.connectionState.value)
+
+        service.connect()
+
+        assertEquals(ConnectionState.Disconnected, serviceRepository.connectionState.value)
+        assertTrue(links.opened.isEmpty(), "nothing opens while the port is held")
+
+        radioOperationLock.release(lease)
+        assertEquals(1, links.opened.size)
+        assertEquals(1, links.opened.single().connects)
+    }
+
+    @Test
     fun `a firmware-maintenance operation closes the link and its end reopens it`() = runTest(testDispatcher) {
         val service = service(SERIAL)
         service.connect()
@@ -488,22 +715,120 @@ class SharedRadioInterfaceServiceTest {
         val service = service()
         // A firmware update deselects the radio, asks for the refresh, then selects the radio again.
         service.setDeviceAddress(null)
-        service.requestGattCacheInvalidationOnNextConnect()
+        service.requestGattCacheInvalidationOnNextConnect(BLE)
         service.setDeviceAddress(BLE)
         assertEquals(1, links.opened.last().gattRefreshes)
         service.setDeviceAddress(TCP)
         service.setDeviceAddress(BLE)
         assertEquals(0, links.opened.last().gattRefreshes, "one request refreshes one link")
 
-        service.requestGattCacheInvalidationOnNextConnect()
+        service.requestGattCacheInvalidationOnNextConnect(BLE)
         assertEquals(1, links.opened.last().gattRefreshes, "the open Bluetooth link takes it at once")
 
         service.setDeviceAddress(null)
-        service.requestGattCacheInvalidationOnNextConnect()
+        service.requestGattCacheInvalidationOnNextConnect(BLE)
         service.disconnect()
         service.setDeviceAddress(BLE)
         assertEquals(0, links.opened.last().gattRefreshes, "a disconnect drops a pending request")
     }
+
+    @Test
+    fun `a GATT refresh request carries through parked replacements to the link that connects`() =
+        runTest(testDispatcher) {
+            links.retryEndsBackoff = false
+            val service = service()
+            service.connect()
+            val parked = links.opened.single()
+            assertEquals(0, parked.gattRefreshes)
+
+            // The firmware asks while the radio's link is parked in its first connecting.
+            service.requestGattCacheInvalidationOnNextConnect(BLE)
+            assertEquals(1, parked.gattRefreshes, "the open link takes the request at once")
+
+            bluetoothRepository.setBluetoothEnabled(false)
+            bluetoothRepository.setBluetoothEnabled(true)
+
+            assertTrue(parked.closed)
+            assertEquals(2, links.opened.size)
+            assertEquals(1, links.opened.last().gattRefreshes, "the request carries to the link that replaces it")
+
+            bluetoothRepository.setBluetoothEnabled(false)
+            bluetoothRepository.setBluetoothEnabled(true)
+
+            assertEquals(3, links.opened.size)
+            assertEquals(
+                0,
+                links.opened.last().gattRefreshes,
+                "one request refreshes one link, never a second transfer",
+            )
+        }
+
+    @Test
+    fun `a GATT refresh request stops after its link connects`() = runTest(testDispatcher) {
+        val service = service()
+        service.setDeviceAddress(null)
+        service.requestGattCacheInvalidationOnNextConnect(BLE)
+        service.setDeviceAddress(BLE)
+
+        val connected = links.opened.single()
+        assertEquals(1, connected.gattRefreshes)
+        connected.connection.value = ConnectionState.Connected
+        connected.connection.value = ConnectionState.Failed(MeshtasticException.Transport("refused"))
+
+        service.connect()
+
+        assertTrue(connected.closed)
+        assertEquals(2, links.opened.size)
+        assertEquals(0, links.opened.last().gattRefreshes, "the request does not outlive the connect it armed")
+    }
+
+    @Test
+    fun `selecting another radio ends a request bound to the deselected one`() = runTest(testDispatcher) {
+        val service = service(BLE)
+        service.setDeviceAddress(null)
+        service.requestGattCacheInvalidationOnNextConnect(BLE)
+
+        service.setDeviceAddress(BLE_OTHER)
+
+        assertEquals(0, links.opened.single().gattRefreshes, "another radio's link never takes the request")
+        service.setDeviceAddress(BLE)
+        assertEquals(0, links.opened.last().gattRefreshes, "the request ended with the deselected radio")
+    }
+
+    @Test
+    fun `a stale admission from a replaced link never spends the re-armed request`() = runTest(testDispatcher) {
+        val service = service()
+        service.connect()
+        val first = links.opened.single()
+        service.requestGattCacheInvalidationOnNextConnect(BLE)
+        assertEquals(1, first.gattRefreshes, "the open link takes the request at once")
+
+        val lease = radioOperationLock.acquire(RadioOperation.FirmwareMaintenance)
+        assertTrue(first.closed, "the maintenance flow closes the link inside its first connecting")
+
+        assertNull(first.host.openSession(), "the replaced link's pipeline admits no session")
+
+        radioOperationLock.release(lease)
+        assertEquals(2, links.opened.size)
+        assertEquals(1, links.opened.last().gattRefreshes, "the re-armed request still reaches the replacement")
+    }
+
+    @Test
+    fun `a session admitted on another radio never spends a request armed for the deselected one`() =
+        runTest(testDispatcher) {
+            val service = service(TCP)
+            service.connect()
+            val tcp = links.opened.single()
+
+            // The firmware arms the request for the radio it deselected while the selected radio's session is still
+            // to be admitted.
+            service.requestGattCacheInvalidationOnNextConnect(BLE)
+            assertNotNull(tcp.host.openSession())
+
+            service.setDeviceAddress(BLE)
+
+            assertEquals(1, links.opened.last().gattRefreshes, "the request still reaches the radio it was armed for")
+        }
 
     @Test
     fun `a failure is shown once and a reconnect after a working connection says nothing`() = runTest(testDispatcher) {
@@ -529,6 +854,57 @@ class SharedRadioInterfaceServiceTest {
             ),
             errors,
         )
+    }
+
+    // The refusal names a reconnect before any connection and a terminal Failed after one; a reconnect after a
+    // working connection stays quiet. Each state is awaited on the published flow before the next is set, so
+    // wasmJs conflation cannot skip an occasion, and each error is awaited as an event, not read off a list.
+    @Test
+    fun `a scan registration refusal surfaces until the link has connected`() = runTest(testDispatcher) {
+        val service = service()
+        val errors = Channel<String>(Channel.UNLIMITED)
+        backgroundScope.launch { service.connectionError.collect { errors.send(it) } }
+        service.connect()
+        val link = links.opened.single()
+        val refused = MeshtasticException.Transport("scan registration refused")
+        link.reasons[refused] = TransportDisconnectReason.BleScanRegistrationFailed
+        val scan = connectionErrorText(TransportDisconnectReason.BleScanRegistrationFailed)
+        val firmware = connectionErrorText(TransportDisconnectReason.FirmwareTooOld)
+
+        link.connection.value = ConnectionState.Reconnecting(refused, attempt = 1)
+        assertEquals(scan, errors.receive(), "the first reconnect names the refusal")
+
+        link.connection.value = ConnectionState.Connected
+        serviceRepository.connectionState.first { it is ConnectionState.Configuring }
+        link.connection.value = ConnectionState.Reconnecting(refused, attempt = 1)
+        serviceRepository.connectionState.first { it is ConnectionState.Reconnecting }
+        link.connection.value =
+            ConnectionState.Failed(MeshtasticException.FirmwareTooOld(required = 30, present = 20))
+        assertEquals(firmware, errors.receive(), "a reconnect after a working connection stays quiet")
+
+        link.connection.value = ConnectionState.Failed(refused)
+        assertEquals(scan, errors.receive(), "a terminal Failed still dispatches the refusal")
+    }
+
+    // A link that never connected names the refusal on its first Failed; an unnamed cause stays silent. The
+    // unnamed state is awaited on the published flow before the named one is driven, so its silence is proven,
+    // not conflated away, and the first error event the pipeline ever delivers must be the refusal's.
+    @Test
+    fun `a scan registration refusal names a first failure`() = runTest(testDispatcher) {
+        val service = service()
+        val errors = Channel<String>(Channel.UNLIMITED)
+        backgroundScope.launch { service.connectionError.collect { errors.send(it) } }
+        service.connect()
+        val link = links.opened.single()
+        val refused = MeshtasticException.Transport("scan registration refused")
+        link.reasons[refused] = TransportDisconnectReason.BleScanRegistrationFailed
+        val scan = connectionErrorText(TransportDisconnectReason.BleScanRegistrationFailed)
+        val unrelated = MeshtasticException.Transport("GATT 133")
+
+        link.connection.value = ConnectionState.Failed(unrelated)
+        serviceRepository.connectionState.first { it == ConnectionState.Failed(unrelated) }
+        link.connection.value = ConnectionState.Failed(refused)
+        assertEquals(scan, errors.receive(), "a first Failed names the refusal")
     }
 
     /** Persists like DataStore: a write lands only when the test commits it, in order. */
@@ -580,6 +956,9 @@ class SharedRadioInterfaceServiceTest {
 
     private companion object {
         const val BLE = "xAA:BB:CC:DD:EE:FF"
+
+        /** A second Bluetooth radio, so a request bound to one can meet another radio's link. */
+        const val BLE_OTHER = "xAA:BB:CC:DD:EE:11"
         const val TCP = "t192.0.2.1"
         const val SERIAL = "s1027:29987:0"
     }

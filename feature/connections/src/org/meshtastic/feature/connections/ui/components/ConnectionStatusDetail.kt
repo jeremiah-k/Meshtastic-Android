@@ -36,6 +36,7 @@ import org.meshtastic.core.resources.connection_failure_unreachable
 import org.meshtastic.core.resources.connection_phase_connecting
 import org.meshtastic.core.resources.connection_phase_handshake_config
 import org.meshtastic.core.resources.connection_phase_handshake_nodes
+import org.meshtastic.core.resources.connection_waiting_to_resume
 import org.meshtastic.core.resources.disconnecting
 import org.meshtastic.core.resources.node_restarting
 import org.meshtastic.core.resources.not_connected
@@ -51,7 +52,7 @@ import kotlin.time.Instant
  * @property status what the connection is doing, shown unless [retry] stands in for it.
  * @property retry the countdown to the next attempt while the client waits out a backoff.
  * @property failure why the last attempt failed, in plain words. The platform's own message stays in the log.
- * @property canConnect whether the client stopped trying, so only the user connecting again brings it back.
+ * @property canConnect whether the client is not trying, so only the user connecting again brings it back.
  */
 data class ConnectionStatusDetail(
     val status: StringResource,
@@ -72,12 +73,15 @@ private const val MILLIS_PER_SECOND = 1_000L
  * @param isBluetooth whether the link is Bluetooth, whose failures name a cause the user can act on
  * @param bluetoothNeedsLocation whether a Bluetooth scan here also needs location services, so an unavailable adapter
  *   names both
+ * @param connectPending whether the service holds a requested connect that will resume by itself, so a Disconnected
+ *   selected radio reads as waiting instead of stopped
  */
 fun ConnectionState.toConnectionStatusDetail(
     now: Instant,
     restartExpected: Boolean = false,
     isBluetooth: Boolean = false,
     bluetoothNeedsLocation: Boolean = false,
+    connectPending: Boolean = false,
 ): ConnectionStatusDetail = when (this) {
     ConnectionState.Connected -> ConnectionStatusDetail(Res.string.connected, retry = null, failure = null)
 
@@ -126,11 +130,18 @@ fun ConnectionState.toConnectionStatusDetail(
         )
 
     ConnectionState.Disconnected ->
-        ConnectionStatusDetail(
-            if (restartExpected) Res.string.node_restarting else Res.string.not_connected,
-            retry = null,
-            failure = null,
-        )
+        when {
+            // A node applying a change that reboots it reads as the restart, whatever else is pending.
+            restartExpected -> ConnectionStatusDetail(Res.string.node_restarting, retry = null, failure = null)
+
+            // The service holds a requested connect for the environment and opens the link by itself when it
+            // returns, so the card stays in progress instead of demanding a Connect the user must not need.
+            connectPending ->
+                ConnectionStatusDetail(Res.string.connection_waiting_to_resume, retry = null, failure = null)
+
+            else ->
+                ConnectionStatusDetail(Res.string.not_connected, retry = null, failure = null, canConnect = true)
+        }
 }
 
 /** A Bluetooth failure names its cause; other links get transport-neutral text, not pairing advice. */
