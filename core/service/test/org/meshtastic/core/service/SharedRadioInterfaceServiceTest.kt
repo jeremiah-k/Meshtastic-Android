@@ -511,6 +511,146 @@ class SharedRadioInterfaceServiceTest {
     }
 
     @Test
+    fun `a connect held for the adapter reports it will resume on its own`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+
+        service().connect()
+
+        assertTrue(links.opened.isEmpty())
+        assertIs<ConnectionState.Disconnected>(serviceRepository.connectionState.value)
+        assertTrue(serviceRepository.connectPending.value)
+
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertEquals(1, links.opened.single().connects)
+        assertFalse(serviceRepository.connectPending.value, "the hold ends once the link opens")
+    }
+
+    @Test
+    fun `a connect held by transport suppression reports it will resume on its own`() = runTest(testDispatcher) {
+        val service = service(SERIAL)
+        service.connect()
+        val link = links.opened.single()
+
+        val lease = radioOperationLock.acquire(RadioOperation.FirmwareMaintenance)
+
+        assertTrue(link.closed, "the maintenance flow owns the port")
+        assertIs<ConnectionState.Disconnected>(serviceRepository.connectionState.value)
+        assertTrue(serviceRepository.connectPending.value)
+
+        radioOperationLock.release(lease)
+
+        assertEquals(2, links.opened.size)
+        assertFalse(serviceRepository.connectPending.value, "the hold ends once the link opens")
+    }
+
+    @Test
+    fun `a stop clears the pending connect so the adapter's return opens nothing`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+
+        val service = service()
+        service.connect()
+        assertTrue(serviceRepository.connectPending.value)
+
+        service.disconnect()
+
+        assertFalse(serviceRepository.connectPending.value)
+
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertTrue(links.opened.isEmpty(), "a stopped connect stays stopped when the adapter returns")
+    }
+
+    @Test
+    fun `a connect that opens at once is never reported as held`() = runTest(testDispatcher) {
+        val service = service()
+        val observed = mutableListOf<Boolean>()
+        backgroundScope.launch { serviceRepository.connectPending.collect { observed += it } }
+
+        service.connect()
+
+        assertEquals(1, links.opened.single().connects)
+        assertFalse(serviceRepository.connectPending.value)
+        assertFalse(observed.any { it }, "an open-at-once connect is never held: observed $observed")
+    }
+
+    @Test
+    fun `a failed attempt is not reported as held`() = runTest(testDispatcher) {
+        links.unopenable += BLE
+        val service = service()
+        val observed = mutableListOf<Boolean>()
+        backgroundScope.launch { serviceRepository.connectPending.collect { observed += it } }
+
+        service.connect()
+
+        assertIs<ConnectionState.Failed>(serviceRepository.connectionState.value)
+        assertFalse(serviceRepository.connectPending.value)
+        assertFalse(observed.any { it }, "a failed attempt is never held: observed $observed")
+    }
+
+    @Test
+    fun `a stopped service clears a held connect flag`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+        val service = service()
+        service.connect()
+        assertTrue(serviceRepository.connectPending.value)
+
+        service.stopLinkAdmission()
+
+        assertIs<LinkAdmissionState.Stopped>(service.linkAdmission.value)
+        assertFalse(serviceRepository.connectPending.value)
+
+        bluetoothRepository.setBluetoothEnabled(true)
+
+        assertTrue(
+            links.opened.isEmpty(),
+            "a stopped service does not open a held connect when the adapter returns",
+        )
+        assertFalse(serviceRepository.connectPending.value)
+    }
+
+    @Test
+    fun `a stop during an in-flight link section clears the pending report`() = runTest(testDispatcher) {
+        val service = service()
+        service.connect()
+        val link = links.opened.single()
+        link.disconnectGate = CompletableDeferred()
+
+        val lease = radioOperationLock.acquire(RadioOperation.FirmwareMaintenance)
+        runCurrent()
+        service.stopLinkAdmission()
+        link.disconnectGate?.complete(Unit)
+        radioOperationLock.release(lease)
+        runCurrent()
+
+        assertEquals(LinkAdmissionState.Stopped, service.linkAdmission.value)
+        assertFalse(serviceRepository.connectPending.value)
+    }
+
+    @Test
+    fun `switching radios ends a hold instead of carrying it to the new radio`() = runTest(testDispatcher) {
+        bluetoothRepository.setBluetoothEnabled(false)
+        val service = service()
+        val observed = mutableListOf<Boolean>()
+        backgroundScope.launch { serviceRepository.connectPending.collect { observed += it } }
+
+        service.connect()
+        assertTrue(serviceRepository.connectPending.value, "the adapter's hold is showing")
+
+        val truesAtSwitch = observed.count { it }
+        service.completeLinkAdmission(TCP)
+        service.setDeviceAddress(TCP)
+
+        assertEquals(1, links.opened.single().connects)
+        assertFalse(serviceRepository.connectPending.value, "the new radio's link opened; the hold did not carry")
+        assertEquals(
+            truesAtSwitch,
+            observed.count { it },
+            "the switch settles the new radio's own state instead of re-reporting the old hold",
+        )
+    }
+
+    @Test
     fun `a link that is not Bluetooth opens while the adapter is off`() = runTest(testDispatcher) {
         // Regression guard: the adapter hold applies only to Bluetooth addresses.
         bluetoothRepository.setBluetoothEnabled(false)
@@ -803,9 +943,10 @@ class SharedRadioInterfaceServiceTest {
         )
         assertEquals(1, links.opened.last().connects)
         assertEquals(
-            adapterReadsBefore + 3,
+            adapterReadsBefore + 4,
             bluetoothRepository.adapterEnabledReads,
-            "both queued returns ran their adapter check after the mutex freed, and one opened the replacement",
+            "both queued returns ran their adapter check after the mutex freed, one opened the replacement, and " +
+                "the pending report read the adapter once",
         )
     }
 

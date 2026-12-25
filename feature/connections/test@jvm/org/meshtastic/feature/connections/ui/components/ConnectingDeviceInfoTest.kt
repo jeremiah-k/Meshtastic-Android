@@ -34,6 +34,7 @@ import org.meshtastic.core.resources.connection_failure_out_of_range
 import org.meshtastic.core.resources.connection_failure_unknown
 import org.meshtastic.core.resources.connection_phase_connecting
 import org.meshtastic.core.resources.connection_stopped_retrying_select
+import org.meshtastic.core.resources.connection_waiting_to_resume
 import org.meshtastic.core.resources.disconnect
 import org.meshtastic.core.resources.getString
 import org.meshtastic.core.resources.node_restarting
@@ -301,6 +302,131 @@ class ConnectingDeviceInfoTest {
     }
 
     // Guards the regular failed-connect recovery card, which still offers Connect (unchanged behavior).
+    @Test
+    fun `a held connect shows the waiting shape with Stop and never Connect`() = runComposeUiTest {
+        setContent {
+            MaterialTheme {
+                ConnectingDeviceInfo(
+                    deviceName = "Field radio",
+                    deviceAddress = "D6:46:B0:62:42:12",
+                    selectionKey = "D6:46:B0:62:42:12",
+                    connectionState = ConnectionState.Disconnected,
+                    connectPending = true,
+                    onClickDisconnect = {},
+                )
+            }
+        }
+        waitForIdle()
+        mainClock.advanceTimeBy(500)
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_waiting_to_resume)).assertExists()
+        onNodeWithText(getString(Res.string.connect)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.connection_stopped_retrying_select)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.stop_connecting)).assertExists()
+    }
+
+    @Test
+    fun `a stop ends the wait and offers Connect once settled`() = runComposeUiTest {
+        var pending by mutableStateOf(true)
+        setContent {
+            MaterialTheme {
+                ConnectingDeviceInfo(
+                    deviceName = "Field radio",
+                    deviceAddress = "D6:46:B0:62:42:12",
+                    selectionKey = "D6:46:B0:62:42:12",
+                    connectionState = ConnectionState.Disconnected,
+                    connectPending = pending,
+                    onClickDisconnect = {},
+                )
+            }
+        }
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_waiting_to_resume)).assertExists()
+        onNodeWithText(getString(Res.string.connect)).assertDoesNotExist()
+
+        pending = false
+        waitForIdle()
+        mainClock.advanceTimeBy(500)
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_waiting_to_resume)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.not_connected)).assertExists()
+        onNodeWithText(getString(Res.string.connect)).assertExists()
+        onNodeWithText(getString(Res.string.stop_connecting)).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a held connect with the adapter off keeps its cancellation action on the adapter-off card`() =
+        runComposeUiTest {
+            val address = "xD6:46:B0:62:42:12"
+            var disconnects = 0
+            setContent {
+                MaterialTheme {
+                    ConnectingDeviceInfo(
+                        deviceName = "Field radio",
+                        deviceAddress = address.drop(1),
+                        selectionKey = address,
+                        connectionState = ConnectionState.Disconnected,
+                        isBluetooth = true,
+                        linkActivation =
+                        LinkAdmissionState.Ready(address).activationFor(address, bluetoothDisabled = true),
+                        connectPending = true,
+                        onClickDisconnect = { disconnects++ },
+                        onClickConnect = {},
+                    )
+                }
+            }
+            waitForIdle()
+            mainClock.advanceTimeBy(500)
+            waitForIdle()
+
+            onNodeWithText(getString(Res.string.connection_failure_bluetooth_unavailable)).assertExists()
+            onNodeWithText(getString(Res.string.connection_waiting_to_resume)).assertDoesNotExist()
+            onNodeWithText(getString(Res.string.connection_stopped_retrying_select)).assertDoesNotExist()
+            onNodeWithText(getString(Res.string.connect)).assertDoesNotExist()
+            onNodeWithText(getString(Res.string.disconnect)).performClick()
+            assertEquals(1, disconnects)
+        }
+
+    @Test
+    fun `a stopped selection offers Connect once the adapter returns`() = runComposeUiTest {
+        val address = "xD6:46:B0:62:42:12"
+        var bluetoothOff by mutableStateOf(true)
+        var connects = 0
+        setContent {
+            MaterialTheme {
+                ConnectingDeviceInfo(
+                    deviceName = "Field radio",
+                    deviceAddress = address.drop(1),
+                    selectionKey = address,
+                    connectionState = ConnectionState.Disconnected,
+                    isBluetooth = true,
+                    linkActivation = LinkAdmissionState.Stopped.activationFor(address, bluetoothOff),
+                    onClickDisconnect = {},
+                    onClickConnect = { connects++ },
+                )
+            }
+        }
+        waitForIdle()
+        mainClock.advanceTimeBy(500)
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_failure_bluetooth_unavailable)).assertExists()
+        onNodeWithText(getString(Res.string.connect)).assertDoesNotExist()
+
+        bluetoothOff = false
+        waitForIdle()
+        mainClock.advanceTimeBy(500)
+        waitForIdle()
+
+        onNodeWithText(getString(Res.string.connection_failure_bluetooth_unavailable)).assertDoesNotExist()
+        onNodeWithText(getString(Res.string.connect)).performClick()
+        assertEquals(1, connects)
+        onNodeWithText(getString(Res.string.stop_connecting)).assertDoesNotExist()
+    }
+
     @Test
     fun `a failed link still offers Connect and names its cause`() = runComposeUiTest {
         setContent {

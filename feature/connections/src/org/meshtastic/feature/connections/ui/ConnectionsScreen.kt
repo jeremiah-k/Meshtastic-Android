@@ -78,6 +78,7 @@ import org.meshtastic.core.model.service.LockdownState
 import org.meshtastic.core.navigation.FirmwareRoute
 import org.meshtastic.core.navigation.Route
 import org.meshtastic.core.navigation.SettingsRoute
+import org.meshtastic.core.repository.LinkAdmissionState
 import org.meshtastic.core.resources.Res
 import org.meshtastic.core.resources.ble_scan_needs_location_services
 import org.meshtastic.core.resources.bluetooth_disabled
@@ -280,6 +281,7 @@ fun ConnectionsScreen(
 ) {
     val restartExpected by connectionsViewModel.restartExpected.collectAsStateWithLifecycle()
     val connectionState by connectionsViewModel.connectionState.collectAsStateWithLifecycle()
+    val connectPending by connectionsViewModel.connectPending.collectAsStateWithLifecycle()
     val ourNode by connectionsViewModel.ourNodeForDisplay.collectAsStateWithLifecycle()
     val firmwareUpdateNotice by connectionsViewModel.firmwareUpdateNotice.collectAsStateWithLifecycle()
     val regionUnset by connectionsViewModel.regionUnset.collectAsStateWithLifecycle()
@@ -385,6 +387,8 @@ fun ConnectionsScreen(
     // is off Wi-Fi. Detected separately so the UI can route to the adapter's settings rather than re-prompting.
     val bluetoothDisabled = isBluetoothDisabled()
     val linkActivation = linkAdmission.activationFor(selectedDevice, bluetoothDisabled)
+    // A stale pending flag cannot hide Connect once the service admission is stopped.
+    val connectPendingForSelection = connectPending && linkAdmission != LinkAdmissionState.Stopped
     val wifiUnavailable = isWifiUnavailable()
     val openBluetoothSettings = rememberOpenBluetoothSettings()
     val openWifiSettings = rememberOpenWifiSettings()
@@ -614,6 +618,7 @@ fun ConnectionsScreen(
                                     connectionState = connectionState,
                                     restartExpected = restartExpected,
                                     linkActivation = linkActivation,
+                                    connectPending = connectPendingForSelection,
                                     onClickDisconnect = { scanModel.disconnect() },
                                     onClickConnect = scanModel::connect,
                                 )
@@ -1066,6 +1071,7 @@ private fun ConnectingDeviceContent(
     connectionState: ConnectionState,
     restartExpected: Boolean,
     linkActivation: LinkActivation,
+    connectPending: Boolean,
     onClickDisconnect: () -> Unit,
     onClickConnect: (String) -> Unit,
 ) {
@@ -1088,6 +1094,7 @@ private fun ConnectingDeviceContent(
         connectionState = connectionState,
         restartExpected = restartExpected,
         linkActivation = linkActivation,
+        connectPending = connectPending,
         isBluetooth = DeviceAddress.parse(selectedDevice)?.interfaceId == InterfaceId.BLUETOOTH,
         onClickDisconnect = onClickDisconnect,
         onClickConnect = { onClickConnect(selectedDevice) },
