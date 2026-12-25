@@ -72,4 +72,47 @@ class NodeRestartTrackerTest {
         runCurrent()
         assertTrue(tracker.restartExpected.value)
     }
+
+    @Test
+    fun `cancelling the window closes it before the expiry`() = runTest {
+        val tracker = NodeRestartTracker(backgroundScope)
+        val window = tracker.expectRestart(window = 10.seconds)
+
+        advanceTimeBy(2.seconds)
+        runCurrent()
+        assertTrue(tracker.restartExpected.value)
+
+        window.cancel()
+
+        assertFalse(tracker.restartExpected.value)
+    }
+
+    @Test
+    fun `a stale window handle does not close a newer window`() = runTest {
+        val tracker = NodeRestartTracker(backgroundScope)
+        val first = tracker.expectRestart(window = 10.seconds)
+        tracker.expectRestart(window = 10.seconds)
+
+        first.cancel()
+
+        assertTrue(tracker.restartExpected.value, "the newer window stays open")
+
+        advanceTimeBy(11.seconds)
+        runCurrent()
+        assertFalse(tracker.restartExpected.value)
+    }
+
+    @Test
+    fun `cancelling an expired window is harmless`() = runTest {
+        val tracker = NodeRestartTracker(backgroundScope)
+        val window = tracker.expectRestart(window = 10.seconds)
+
+        advanceTimeBy(11.seconds)
+        runCurrent()
+        assertFalse(tracker.restartExpected.value)
+
+        window.cancel()
+
+        assertFalse(tracker.restartExpected.value)
+    }
 }

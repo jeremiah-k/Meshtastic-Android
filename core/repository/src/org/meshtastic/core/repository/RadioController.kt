@@ -53,6 +53,12 @@ interface RadioController :
     /** Monotonic radio-session generation used to reject work captured by a replaced connection. */
     val sessionGeneration: StateFlow<Long>
 
+    /** Live transport selection, or null when no radio is selected. */
+    val currentDeviceAddressFlow: StateFlow<String?>
+
+    /** The radio session currently admitted for the selected link, or null. */
+    val activeSession: StateFlow<RadioSessionContext?>
+
     /** Clears the current [clientNotification]. */
     fun clearClientNotification()
 
@@ -109,8 +115,28 @@ interface RadioController :
     suspend fun setDeviceAddress(address: String)
 
     /**
-     * Requests that the next BLE connection invalidates Android's GATT service cache. Call before [setDeviceAddress]
-     * when reconnecting after a firmware update.
+     * Requests that the next BLE connection to [address] invalidates Android's GATT service cache. Call with the
+     * explicit firmware target address before [setDeviceAddress] when reconnecting after a firmware update.
      */
-    fun requestGattCacheInvalidationOnNextConnect()
+    suspend fun requestGattCacheInvalidationOnNextConnect(address: String)
+
+    /**
+     * Restores [address] after a firmware flash only while the live transport selection is deselected or already
+     * [address]. The check, optional GATT cache refresh arm and reselect run under the device-switch mutex, so a newer
+     * user selection is never overridden and a skipped restore leaves no refresh armed for it. Returns true when
+     * [address] is the live selection after the call.
+     */
+    suspend fun restoreAfterFirmwareUpdate(address: String, refreshGattCache: Boolean): Boolean
+
+    /**
+     * Runs [block] only while [expectedAddress] is the live transport selection and, when [expectedSessionGeneration]
+     * is non-null, that session still owns the selected link. Serialized with device switching so a suspended
+     * destructive action cannot land on a radio selected meanwhile. Returns null without running [block] when ownership
+     * moved.
+     */
+    suspend fun <T> runIfRadioOwned(
+        expectedAddress: String,
+        expectedSessionGeneration: Long?,
+        block: suspend () -> T,
+    ): T?
 }

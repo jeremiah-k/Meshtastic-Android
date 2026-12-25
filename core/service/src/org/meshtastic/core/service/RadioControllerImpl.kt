@@ -35,7 +35,9 @@ import kotlinx.coroutines.withContext
 import org.meshtastic.core.common.database.DatabaseManager
 import org.meshtastic.core.common.di.ServiceScope
 import org.meshtastic.core.common.state.RadioOperationLock
+import org.meshtastic.core.common.util.NO_DEVICE_SELECTED
 import org.meshtastic.core.common.util.isValidDeviceAddress
+import org.meshtastic.core.model.isBluetoothAddress
 import org.meshtastic.core.repository.AdminController
 import org.meshtastic.core.repository.AdminEditScope
 import org.meshtastic.core.repository.ConnectionIdentity
@@ -175,7 +177,20 @@ class RadioControllerImpl(
     // The device-activation serialization shared with the service startup and database sync (see [DeviceSwitchMutex]).
     private val deviceSwitchMutex = deviceSwitchLock.mutex
 
+    private val deviceSwitchTransaction =
+        DeviceSwitchTransaction(
+            radioInterfaceService = radioInterfaceService,
+            nodeManager = nodeManager,
+            databaseManager = databaseManager,
+            serviceNotifications = serviceNotifications,
+            meshPrefs = meshPrefs,
+        )
+
     override val sessionGeneration: StateFlow<Long> = radioInterfaceService.sessionGeneration
+
+    override val currentDeviceAddressFlow: StateFlow<String?> = radioInterfaceService.currentDeviceAddressFlow
+
+    override val activeSession: StateFlow<RadioSessionContext?> = radioInterfaceService.activeSession
 
     init {
         // Reconcile the connection-session identity at every radio-session boundary (stop/start cycle), not only
@@ -321,7 +336,6 @@ class RadioControllerImpl(
         deviceAddressChangeHook.onDeviceAddressChanged()
     }
 
-    @Suppress("TooGenericExceptionCaught")
     override suspend fun setDeviceAddress(address: String) {
         deviceSwitchMutex.withLock {
             // The transport service updates its selected-address flow synchronously, while MeshPrefs persists on an
@@ -341,59 +355,143 @@ class RadioControllerImpl(
                 }
                 meshPrefs.setDeviceAddress(address)
             } else {
-                // Revoke the old radio session before publishing a different database. Otherwise the old session
-                // can deliver one last frame after switchDevice() has moved currentDb, writing stale-session data into
-                // the new device's database.
-                radioInterfaceService.disconnect()
-                var writtenAdmission: LinkAdmissionState? = null
-                var replacedAdmission: LinkAdmissionState? = null
-                try {
-                    switchDevice(address)
-                    val tentativeAdmission =
-                        if (isValidDeviceAddress(address)) {
-                            LinkAdmissionState.Ready(address)
-                        } else {
-                            LinkAdmissionState.Pending(null)
-                        }
-                    val replaced = radioInterfaceService.claimLinkAdmission(tentativeAdmission)
-                    if (replaced != null) {
-                        replacedAdmission = replaced
-                        writtenAdmission = tentativeAdmission
-                    }
-                    check(radioInterfaceService.setDeviceAddress(address)) {
-                        "Transport rejected the new device address"
-                    }
-                } catch (failure: Exception) {
-                    val expectedWritten = writtenAdmission
-                    val restored = replacedAdmission
-                    val ownedAdmission =
-                        if (expectedWritten != null && restored != null) {
-                            if (radioInterfaceService.transitionLinkAdmission(expectedWritten, restored)) {
-                                restored
-                            } else {
-                                null
-                            }
-                        } else {
-                            null
-                        }
-                    withContext(NonCancellable) { rollbackDeviceSwitch(previousAddress, failure) }
-                    if (
-                        ownedAdmission != null &&
-                        ownedAdmission != LinkAdmissionState.Stopped &&
-                        radioInterfaceService.getDeviceAddress() != previousAddress
-                    ) {
-                        radioInterfaceService.transitionLinkAdmission(ownedAdmission, LinkAdmissionState.Pending(null))
-                    }
-                    throw failure
-                }
+                // The firmware arms the refresh before it asks for the reconnect, while this switch stops the old
+                // link; the shared switch path carries that target across the stop and re-arms it before the
+                // selection publishes, so the opened link takes it before its first connect.
+                deviceSwitchTransaction.switchSelectionTo(address, previousAddress, armGattRefresh = false)
             }
         }
         // Keep callbacks outside the transition mutex so observers cannot deadlock by scheduling another selection.
         deviceAddressChangeHook.onDeviceAddressChanged()
     }
 
-    override fun requestGattCacheInvalidationOnNextConnect() {
-        radioInterfaceService.requestGattCacheInvalidationOnNextConnect()
+    override suspend fun requestGattCacheInvalidationOnNextConnect(address: String) {
+        radioInterfaceService.requestGattCacheInvalidationOnNextConnect(address)
+    }
+
+    override suspend fun restoreAfterFirmwareUpdate(address: String, refreshGattCache: Boolean): Boolean {
+        val restored = deviceSwitchMutex.withLock {
+            val liveSelection = radioInterfaceService.getDeviceAddress()
+            if (!liveSelection.isNullOrBlank() && liveSelection != NO_DEVICE_SELECTED && liveSelection != address) {
+                return@withLock false
+            }
+            val armGattRefresh = refreshGattCache && address.isBluetoothAddress
+            if (liveSelection == address) {
+                if (armGattRefresh) {
+                    radioInterfaceService.requestGattCacheInvalidationOnNextConnect(address)
+                }
+                val accepted = radioInterfaceService.setDeviceAddress(address)
+                check(accepted || radioInterfaceService.getDeviceAddress() == address) {
+                    "Transport rejected the post-update device address"
+                }
+                meshPrefs.setDeviceAddress(address)
+            } else {
+                deviceSwitchTransaction.switchSelectionTo(address, liveSelection, armGattRefresh)
+            }
+            true
+        }
+        if (restored) deviceAddressChangeHook.onDeviceAddressChanged()
+        return restored
+    }
+
+    override suspend fun <T> runIfRadioOwned(
+        expectedAddress: String,
+        expectedSessionGeneration: Long?,
+        block: suspend () -> T,
+    ): T? = deviceSwitchMutex.withLock {
+        if (radioInterfaceService.getDeviceAddress() != expectedAddress) return@withLock null
+        if (expectedSessionGeneration != null) {
+            val session = radioInterfaceService.activeSession.value
+            if (
+                session == null ||
+                session.address != expectedAddress ||
+                session.generation != expectedSessionGeneration ||
+                !radioInterfaceService.isSessionActive(session)
+            ) {
+                return@withLock null
+            }
+        }
+        block()
+    }
+}
+
+/**
+ * One lock-held device-switch transaction — an ordinary selection change or a deselected firmware restore — and its
+ * rollback. It owns no lock of its own: every entry runs from [RadioControllerImpl] while it holds the shared
+ * device-switch mutex, keeping stop and selection, database ownership, reset and rollback serialized with startup and
+ * persistence.
+ */
+private class DeviceSwitchTransaction(
+    private val radioInterfaceService: RadioInterfaceService,
+    private val nodeManager: NodeManager,
+    private val databaseManager: DatabaseManager,
+    private val serviceNotifications: MeshNotificationManager,
+    private val meshPrefs: MeshPrefs,
+) {
+    /**
+     * Captures a pending refresh for the incoming radio before the stop (the stop clears the armed request), revokes
+     * the old radio session, activates the radio's database, completes its admission so the gate cannot refuse the
+     * radio this switch deliberately targets, re-arms the refresh after activation and before the transport publishes
+     * the selection, and rolls the switch back — admission included — on failure. Never admits a radio other than
+     * [address]. Every call enters from [RadioControllerImpl] under its device-switch mutex.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    suspend fun switchSelectionTo(address: String, previousAddress: String?, armGattRefresh: Boolean) {
+        val pendingGattRefresh =
+            if (armGattRefresh) {
+                address
+            } else {
+                radioInterfaceService.pendingGattCacheInvalidationAddress?.takeIf { it == address }
+            }
+
+        // Revoke the old radio session before publishing a different database. Otherwise the old session can deliver
+        // one last frame after switchDevice() has moved currentDb, writing stale-session data into the new device's
+        // database.
+        radioInterfaceService.disconnect()
+        var writtenAdmission: LinkAdmissionState? = null
+        var replacedAdmission: LinkAdmissionState? = null
+        try {
+            switchDevice(address)
+            val tentativeAdmission =
+                if (isValidDeviceAddress(address)) {
+                    LinkAdmissionState.Ready(address)
+                } else {
+                    LinkAdmissionState.Pending(null)
+                }
+            val replaced = radioInterfaceService.claimLinkAdmission(tentativeAdmission)
+            if (replaced != null) {
+                replacedAdmission = replaced
+                writtenAdmission = tentativeAdmission
+            }
+            if (pendingGattRefresh != null) {
+                radioInterfaceService.requestGattCacheInvalidationOnNextConnect(pendingGattRefresh)
+            }
+            check(radioInterfaceService.setDeviceAddress(address)) {
+                "Transport rejected the new device address"
+            }
+        } catch (failure: Exception) {
+            val expectedWritten = writtenAdmission
+            val restored = replacedAdmission
+            val ownedAdmission =
+                if (expectedWritten != null && restored != null) {
+                    if (radioInterfaceService.transitionLinkAdmission(expectedWritten, restored)) {
+                        restored
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            withContext(NonCancellable) { rollbackDeviceSwitch(previousAddress, failure) }
+            if (
+                ownedAdmission != null &&
+                ownedAdmission != LinkAdmissionState.Stopped &&
+                radioInterfaceService.getDeviceAddress() != previousAddress
+            ) {
+                radioInterfaceService.transitionLinkAdmission(ownedAdmission, LinkAdmissionState.Pending(null))
+            }
+            throw failure
+        }
     }
 
     private suspend fun switchDevice(deviceAddr: String) {
