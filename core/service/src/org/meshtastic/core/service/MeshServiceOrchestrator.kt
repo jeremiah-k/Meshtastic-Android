@@ -22,6 +22,7 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import org.meshtastic.core.common.database.DatabaseManager
 import org.meshtastic.core.common.util.handledLaunch
 import org.meshtastic.core.common.util.isValidDeviceAddress
@@ -38,6 +40,7 @@ import org.meshtastic.core.common.util.safeCatching
 import org.meshtastic.core.common.util.safeCatchingAll
 import org.meshtastic.core.di.CoroutineDispatchers
 import org.meshtastic.core.model.DeviceAddress
+import org.meshtastic.core.repository.LinkAdmissionState
 import org.meshtastic.core.repository.MeshConnectionManager
 import org.meshtastic.core.repository.MeshNotificationManager
 import org.meshtastic.core.repository.NodeManager
@@ -78,12 +81,18 @@ class MeshServiceOrchestrator(
     private val dispatchers: CoroutineDispatchers,
     private val localNetworkAccess: LocalNetworkAccess,
     private val lastBleNodeRecorder: LastBleNodeRecorder,
+    deviceSwitchLock: DeviceSwitchMutex,
 ) {
     // Per-start coroutine scope. A fresh scope is created on each start() and cancelled on stop(), so all collectors
     // launched from start() are torn down cleanly and do not accumulate across start/stop/start cycles.
     // Held in an atomic ref so concurrent start()/stop() callers serialize on compareAndSet rather than racing through
     // a check-then-set on a plain var.
     private val scopeRef = atomic<CoroutineScope?>(null)
+
+    // The device-activation serialization the explicit switch holds (see [DeviceSwitchMutex]). The startup and the
+    // mid-session database sync take it around their own activation steps, so a startup whose selection moved cannot
+    // interleave its remaining steps with a newer selection's switch.
+    private val deviceSwitchMutex = deviceSwitchLock.mutex
 
     /** The disconnect the last [stop] left running. A [start] waits for it, or it could close the new link. */
     private val pendingDisconnect = atomic<Job?>(null)
@@ -100,36 +109,81 @@ class MeshServiceOrchestrator(
     // If no device is ever selected this suspends indefinitely for the lifetime of newScope;
     // by design the radio must not connect without a selected device. This mirrors
     // MeshService's foreground-service stay-alive gate (isValidDeviceAddress).
+    //
+    // Link admission stays closed until the database switch, cached-node load and pending disconnect drain finish.
+    // A direct Connect retry therefore fails closed while startup is pending or after it fails, and the card can show
+    // activation as non-actionable instead of opening a link before startup reaches legitimate admission.
+    //
+    // Ownership: the captured selection identity gates every step. The startup takes admission only while the
+    // selection still names its radio and the service has not stopped (claimStartupAdmission), runs its database
+    // switch and cached-node load under the device-switch lock the explicit switch holds, and applies completion or
+    // failure under the same lock only while the selection still names it — so an explicit switch, a deselection or
+    // a stop that lands mid-startup wins, and the superseded startup performs no further side effect on admission,
+    // the active database, its ready address or the transport.
+    @Suppress("TooGenericExceptionCaught", "ReturnCount")
     private suspend fun coldStartConnect() {
-        val address = radioInterfaceService.currentDeviceAddressFlow.first(::isValidDeviceAddress)
-        databaseManager.switchActiveDatabase(address)
-        // Load cached nodes from the now-active per-device DB before connect() so the firmware
-        // handshake doesn't see a stale/empty node set. Previously this ran synchronously in
-        // start() and raced ahead of the DB switch, reading the default (or null) DB.
-        nodeManager.loadCachedNodeDB()
-        // Android 17 gates the socket, not just discovery: a TCP connect without ACCESS_LOCAL_NETWORK times out
-        // rather than failing fast. There is no Activity here to request from, so warn — the alert is a StateFlow,
-        // still waiting when the user next opens the app — and then connect ANYWAY, for two load-bearing reasons:
-        // the address prefix says nothing about locality (a radio reached over a public IP, a port-forward, or a
-        // VPN needs no local-network permission and must keep working), and connect() is the sole installer of the
-        // transport-recovery listeners (BLE state, network availability, USB replug) — skipping it would leave a
-        // later successful manual connect with no recovery layer for the life of the process. The OS enforces the
-        // permission at the socket, so a genuinely local connect fails exactly as it would have; the difference is
-        // the user now has an explanation and the fix in hand.
-        if (DeviceAddress.parse(address)?.interfaceId?.isNetwork == true && !localNetworkAccess.isGranted()) {
-            Logger.w { "Local network access not granted; the persisted TCP reconnect may time out" }
-            serviceStateWriter.setErrorMessage(
-                // Same shape as ScannerViewModel's scan-failure messages: resource lookup can fail outside a
-                // fully wired resource environment, and an untranslated warning beats no warning at all.
-                text =
-                safeCatchingAll { getStringSuspend(Res.string.local_network_permission_denied_hint) }
-                    .getOrDefault(UNTRANSLATED_LOCAL_NETWORK_PERMISSION_DENIED_HINT),
-                severity = Severity.Warn,
-            )
+        val address = radioInterfaceService.currentDeviceAddressFlow.first(::isValidDeviceAddress) ?: return
+        if (!radioInterfaceService.claimStartupAdmission(address)) return
+        try {
+            deviceSwitchMutex.withLock {
+                if (radioInterfaceService.getDeviceAddress() != address) return
+                databaseManager.switchActiveDatabase(address)
+                // Load cached nodes from the now-active per-device DB before connect() so the firmware
+                // handshake doesn't see a stale/empty node set. Previously this ran synchronously in
+                // start() and raced ahead of the DB switch, reading the default (or null) DB.
+                nodeManager.loadCachedNodeDB()
+            }
+            // Android 17 gates the socket, not just discovery: a TCP connect without ACCESS_LOCAL_NETWORK times out
+            // rather than failing fast. There is no Activity here to request from, so warn — the alert is a StateFlow,
+            // still waiting when the user next opens the app — and then connect ANYWAY, for two load-bearing reasons:
+            // the address prefix says nothing about locality (a radio reached over a public IP, a port-forward, or a
+            // VPN needs no local-network permission and must keep working), and connect() is the sole installer of the
+            // transport-recovery listeners (BLE state, network availability, USB replug) — skipping it would leave a
+            // later successful manual connect with no recovery layer for the life of the process. The OS enforces the
+            // permission at the socket, so a genuinely local connect fails exactly as it would have; the difference is
+            // the user now has an explanation and the fix in hand.
+            if (DeviceAddress.parse(address)?.interfaceId?.isNetwork == true && !localNetworkAccess.isGranted()) {
+                Logger.w { "Local network access not granted; the persisted TCP reconnect may time out" }
+                serviceStateWriter.setErrorMessage(
+                    // Same shape as ScannerViewModel's scan-failure messages: resource lookup can fail outside a
+                    // fully wired resource environment, and an untranslated warning beats no warning at all.
+                    text =
+                    safeCatchingAll { getStringSuspend(Res.string.local_network_permission_denied_hint) }
+                        .getOrDefault(UNTRANSLATED_LOCAL_NETWORK_PERMISSION_DENIED_HINT),
+                    severity = Severity.Warn,
+                )
+            }
+            pendingDisconnect.value?.join()
+            deviceSwitchMutex.withLock {
+                if (radioInterfaceService.getDeviceAddress() != address) {
+                    Logger.i { "Selection moved during startup; leaving link admission to the current owner" }
+                    return
+                }
+                if (
+                    radioInterfaceService.transitionLinkAdmission(
+                        LinkAdmissionState.Pending(address),
+                        LinkAdmissionState.Ready(address),
+                    )
+                ) {
+                    Logger.i { "Per-device database initialized, connecting radio" }
+                    radioInterfaceService.connect()
+                } else {
+                    Logger.i { "Link admission moved during startup; leaving it to the current owner" }
+                }
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            deviceSwitchMutex.withLock {
+                if (radioInterfaceService.getDeviceAddress() == address) {
+                    radioInterfaceService.transitionLinkAdmission(
+                        LinkAdmissionState.Pending(address),
+                        LinkAdmissionState.Failed(address),
+                    )
+                }
+            }
+            throw failure
         }
-        pendingDisconnect.value?.join()
-        Logger.i { "Per-device database initialized, connecting radio" }
-        radioInterfaceService.connect()
     }
 
     /** Whether the orchestrator is currently running. */
@@ -161,6 +215,10 @@ class MeshServiceOrchestrator(
 
         Logger.i { "Starting mesh service orchestrator" }
 
+        // A stopped service's retained selection restarts through startup admission: raise Stopped atomically so the
+        // startup's claim can take ownership, while a stop that lands against this startup still wins over it.
+        radioInterfaceService.transitionLinkAdmission(LinkAdmissionState.Stopped, LinkAdmissionState.Pending(null))
+
         serviceNotifications.initChannels()
         connectionManager.updateStatusNotification()
 
@@ -189,13 +247,17 @@ class MeshServiceOrchestrator(
         // for the lifetime of this orchestrator scope. safeCatching re-throws CancellationException
         // so scope cancellation still propagates cleanly.
         //
-        // Note: cold-start ordering (valid address -> DB switch -> connect) is enforced above,
-        // but a mid-session device switch via setDeviceAddress() races this DB switch against the
-        // transport restart. Pre-existing behavior, not introduced by the lifecycle refactor.
+        // The switch runs under the device-switch lock and re-checks the selection inside it: an
+        // emission that no longer names the selected radio must not move the active database,
+        // and while this switch holds the lock, a newer selection's switch orders after it
+        // instead of being reverted by it.
         radioInterfaceService.currentDeviceAddressFlow
             .onEach { addr ->
-                safeCatching { databaseManager.switchActiveDatabase(addr) }
-                    .onFailure { err -> Logger.e(err) { "Failed to switch active database on address update" } }
+                deviceSwitchMutex.withLock {
+                    if (radioInterfaceService.getDeviceAddress() != addr) return@onEach
+                    safeCatching { databaseManager.switchActiveDatabase(addr) }
+                        .onFailure { err -> Logger.e(err) { "Failed to switch active database on address update" } }
+                }
             }
             .launchIn(newScope)
 
@@ -211,6 +273,7 @@ class MeshServiceOrchestrator(
      */
     fun stop() {
         Logger.i { "Stopping mesh service orchestrator" }
+        radioInterfaceService.stopLinkAdmission()
         takServerIntegration.stop()
         // Best-effort polite goodbye on service teardown (onDestroy / process shutdown). We launch
         // on a fresh detached scope — not the orchestrator's per-start scope — so the subsequent
