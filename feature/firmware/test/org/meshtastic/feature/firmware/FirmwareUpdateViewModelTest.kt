@@ -18,6 +18,7 @@ package org.meshtastic.feature.firmware
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -1007,6 +1008,11 @@ class FirmwareUpdateViewModelTest : FirmwareUpdateViewModelTestFixture() {
             radioController.gattCacheInvalidationRequested,
             "BLE post-update reconnect should request GATT cache invalidation",
         )
+        assertEquals(
+            radioController.lastSetDeviceAddress,
+            radioController.gattCacheInvalidationRequestedFor,
+            "the request arms the explicit target address the reconnect re-selects",
+        )
     }
 
     @Test
@@ -1047,5 +1053,270 @@ class FirmwareUpdateViewModelTest : FirmwareUpdateViewModelTestFixture() {
             radioController.gattCacheInvalidationRequested,
             "BLE-prefixed (x) post-update reconnect should request GATT cache invalidation",
         )
+    }
+
+    @Test
+    fun `cancelling during the post-flash restore still reselects and arms the original radio`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        val restoring = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        radioController.beforeGattCacheInvalidation = {
+            restoring.complete(Unit)
+            release.await()
+        }
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate()
+        runCurrent()
+        assertIs<FirmwareUpdateState.Verifying>(viewModel.state.value)
+        assertTrue(restoring.isCompleted)
+        assertNull(radioController.lastSetDeviceAddress, "the reselect waits for the GATT arm")
+
+        viewModel.cancelUpdate()
+        runCurrent()
+        release.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(target, radioController.gattCacheInvalidationRequestedFor)
+        assertEquals(target, radioController.lastSetDeviceAddress, "cancelling restore still reselects the radio")
+        assertIs<FirmwareUpdateState.Ready>(viewModel.state.value)
+    }
+
+    @Test
+    fun `cancelling the post-flash restore does not override a radio the user selected meanwhile`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        val restoring = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        radioController.beforeGattCacheInvalidation = {
+            restoring.complete(Unit)
+            release.await()
+        }
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            radioPrefs.devAddr.value = null
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate()
+        runCurrent()
+        assertTrue(restoring.isCompleted)
+
+        viewModel.cancelUpdate()
+        runCurrent()
+        val selecting = launch { radioController.setDeviceAddress(other) }
+        runCurrent()
+        radioPrefs.devAddr.value = other
+        assertFalse(selecting.isCompleted, "the user selection waits for the restore switch")
+        release.complete(Unit)
+        advanceUntilIdle()
+        selecting.join()
+
+        assertEquals(target, radioController.gattCacheInvalidationRequestedFor)
+        assertEquals(other, radioController.lastSetDeviceAddress)
+        assertEquals(other, radioController.selectedDeviceAddress)
+        assertEquals(other, radioPrefs.devAddr.value)
+    }
+
+    @Test
+    fun `post-flash restore leaves a radio the user selected before verification alone`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            radioController.setDeviceAddress(other)
+            radioPrefs.devAddr.value = other
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate()
+        advanceUntilIdle()
+
+        assertIs<FirmwareUpdateState.VerificationFailed>(viewModel.state.value)
+        assertEquals(other, radioController.lastSetDeviceAddress, "a later user selection must not be overridden")
+        assertFalse(radioController.gattCacheInvalidationRequested, "no refresh is armed for a moved selection")
+    }
+
+    @Test
+    fun `a failed update that wrote nothing does not override a radio the user selected meanwhile`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            radioController.setDeviceAddress(other)
+            radioPrefs.devAddr.value = other
+            updateState(FirmwareUpdateState.Error(UiText.DynamicString("download failed"), nothingWritten = true))
+            null
+        }
+
+        viewModel.startUpdate()
+        advanceUntilIdle()
+
+        assertIs<FirmwareUpdateState.Error>(viewModel.state.value)
+        assertEquals(
+            other,
+            radioController.lastSetDeviceAddress,
+            "cleanup must not override the user's newer selection",
+        )
+    }
+
+    @Test
+    fun `post-flash restore follows the live selection when prefs still name the target`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            // The user moved the live transport to another radio while the async prefs mirror still shows target.
+            radioController.setDeviceAddress(other)
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate()
+        advanceUntilIdle()
+
+        assertIs<FirmwareUpdateState.VerificationFailed>(viewModel.state.value)
+        assertEquals(other, radioController.lastSetDeviceAddress, "live selection wins over stale prefs")
+        assertFalse(radioController.gattCacheInvalidationRequested, "no refresh is armed for the newer live selection")
+    }
+
+    @Test
+    fun `post-flash restore restores a live deselected radio despite stale prefs naming another`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            // The flash left the live transport deselected; the prefs mirror still carries an older selection.
+            radioPrefs.devAddr.value = other
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate()
+        runCurrent()
+
+        assertEquals(target, radioController.lastSetDeviceAddress)
+        assertEquals(target, radioController.gattCacheInvalidationRequestedFor)
+    }
+
+    @Test
+    fun `a radio with the same release selected during verification is not verified or wiped`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        val release = FirmwareRelease(id = "v2.8.3.771efca", title = "2.8.3", zipUrl = "url", releaseNotes = "")
+        firmwareReleaseRepository.setStableRelease(release)
+        deviceHardwareRepository.defaultResult =
+            Result.success(DeviceHardware(hwModel = 1, architecture = "nrf52", platformioTarget = "tbeam"))
+        radioPrefs.devAddr.value = target
+        nodeRepository.setMyNodeInfo(
+            TestDataFactory.createMyNodeInfo(myNodeNum = 123, firmwareVersion = "0.9.0", pioEnv = "tbeam"),
+        )
+        nodeRepository.setOurNode(TestDataFactory.createTestNode(num = 123, userId = "!1234abcd"))
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate(wipeDevice = true)
+        runCurrent()
+        assertIs<FirmwareUpdateState.Verifying>(viewModel.state.value)
+
+        // The user selects another radio running the same release while A is waiting to reconnect.
+        radioController.setDeviceAddress(other)
+        radioPrefs.devAddr.value = other
+        radioController.setConnectionState(ConnectionState.Connected)
+        nodeRepository.setOurNode(TestDataFactory.createTestNode(num = 456, userId = "!4567"))
+        nodeRepository.setMyNodeInfo(
+            TestDataFactory.createMyNodeInfo(myNodeNum = 456, firmwareVersion = "2.8.3.771efca", pioEnv = "tbeam"),
+        )
+        advanceUntilIdle()
+
+        assertIs<FirmwareUpdateState.VerificationFailed>(viewModel.state.value)
+        assertTrue(radioController.factoryResetCalls.isEmpty(), "the other radio must not be factory reset")
+        assertEquals(0, firmwareRecoveryDataSource.clearCount, "the target's recovery record stays intact")
+    }
+
+    @Test
+    fun `a radio change during the verification settle delay aborts success and the wipe`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate(wipeDevice = true)
+        runCurrent()
+        radioController.setConnectionState(ConnectionState.Connected)
+        runCurrent()
+        assertIs<FirmwareUpdateState.Verifying>(viewModel.state.value)
+
+        radioController.setDeviceAddress(other)
+        radioController.setConnectionState(ConnectionState.Connected)
+        advanceUntilIdle()
+
+        assertIs<FirmwareUpdateState.VerificationFailed>(viewModel.state.value)
+        assertTrue(radioController.factoryResetCalls.isEmpty())
+        assertEquals(0, firmwareRecoveryDataSource.clearCount)
+    }
+
+    @Test
+    fun `a factory reset in flight keeps the verified target while a newer selection waits`() = runTest {
+        val target = "xAA:BB:CC:DD:EE:FF"
+        val other = "x11:22:33:44:55:66"
+        radioPrefs.devAddr.value = target
+        viewModel = createViewModel()
+        advanceUntilIdle()
+        val resetStarted = CompletableDeferred<Unit>()
+        val releaseReset = CompletableDeferred<Unit>()
+        radioController.beforeFactoryReset = {
+            resetStarted.complete(Unit)
+            releaseReset.await()
+        }
+        firmwareUpdateManager.startUpdateHandler = { _, _, _, updateState, _ ->
+            updateState(FirmwareUpdateState.Success())
+            null
+        }
+
+        viewModel.startUpdate(wipeDevice = true)
+        runCurrent()
+        radioController.setConnectionState(ConnectionState.Connected)
+        advanceUntilIdle()
+        assertTrue(resetStarted.isCompleted)
+        assertIs<FirmwareUpdateState.Verifying>(viewModel.state.value)
+
+        val selecting = launch { radioController.setDeviceAddress(other) }
+        runCurrent()
+        assertFalse(selecting.isCompleted, "switching radios waits for the target's reset")
+
+        releaseReset.complete(Unit)
+        advanceUntilIdle()
+        selecting.join()
+
+        assertEquals(listOf(123), radioController.factoryResetCalls)
+        assertEquals(other, radioController.selectedDeviceAddress)
     }
 }
