@@ -46,6 +46,12 @@ class FakeDatabaseProvider : DatabaseProvider {
         return block(db)
     }
 
+    /** Points the provider at an open database without closing the previous one; tests own closing each database. */
+    fun switchTo(database: MeshtasticDatabase) {
+        db = database
+        _currentDb.value = database
+    }
+
     /**
      * Simulates the active-DB switch that happens when the app selects a different device — the new DB has no rows, so
      * any cache that lived only in the previous DB is gone. Closes the prior DB to free its resources.

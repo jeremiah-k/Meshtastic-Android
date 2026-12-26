@@ -26,6 +26,7 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
@@ -252,16 +253,21 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         contactKey: String,
         getNode: suspend (String?) -> Node,
         pagingSource: (PacketDao) -> PagingSource<Int, PacketEntity>,
-    ): Flow<PagingData<Message>> = Pager(
-        config =
-        PagingConfig(
-            pageSize = MESSAGES_PAGE_SIZE,
-            enablePlaceholders = false,
-            initialLoadSize = MESSAGES_PAGE_SIZE,
-        ),
-        pagingSourceFactory = { pagingSource(dbManager.currentDb.value.packetDao()) },
-    )
-        .flow
+    ): Flow<PagingData<Message>> = dbManager.currentDb
+        .flatMapLatest { database ->
+            Pager(
+                config =
+                PagingConfig(
+                    pageSize = MESSAGES_PAGE_SIZE,
+                    enablePlaceholders = false,
+                    initialLoadSize = MESSAGES_PAGE_SIZE,
+                ),
+                // Capture the database; never poll currentDb.value here, or the pager stays latched on the
+                // database that was active when the flow was first collected.
+                pagingSourceFactory = { pagingSource(database.packetDao()) },
+            )
+                .flow
+        }
         .map { pagingData ->
             val cachedGetNode = memoize(getNode)
             val replyCache = mutableMapOf<Int, PacketEntity?>()
