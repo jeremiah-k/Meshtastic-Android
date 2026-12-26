@@ -514,6 +514,113 @@ abstract class CommonPacketRepositoryTest {
     }
 
     @Test
+    fun `paged reply parents resolve in their own generation's database across a switch`() = runTest(testDispatcher) {
+        val contact = "0^all"
+        val parentId = 31
+        // Each database carries a different parent under the SAME packet id, so any lookup that
+        // escapes the generation's own database resolves the collision against the wrong parent.
+        repository.savePacket(0, contact, textPacket(id = parentId, text = "A parent"), 1L)
+        repository.savePacket(0, contact, textPacket(id = 32, text = "A reply").copy(replyId = parentId), 2L)
+        val dbA = dbProvider.currentDb.value
+        val dbB = getInMemoryDatabaseBuilder().build()
+        dbProvider.switchTo(dbB)
+        repository.savePacket(0, contact, textPacket(id = parentId, text = "B parent"), 1L)
+        repository.savePacket(0, contact, textPacket(id = 33, text = "B reply").copy(replyId = parentId), 2L)
+        dbProvider.switchTo(dbA)
+
+        // Paging's producer pipeline never progresses on the virtual-time test scheduler (same
+        // reasoning as the db-switch test above): collection and snapshot waits run on real
+        // dispatchers. Plain collect presents generations sequentially, so a generation parked
+        // mid-decoration completes before the next one is accepted.
+        val cachingJob = Job()
+        val cachingScope = CoroutineScope(Dispatchers.Default + cachingJob)
+        val presenter = PagingDataTestPresenter<Message>()
+        // The fixtures share one sender node, so each generation's decoration makes exactly one
+        // getNode call; the gates park the first decoration across the switch and hold the second
+        // until the first generation has been asserted on.
+        val firstDecorationStarted = CompletableDeferred<Unit>()
+        val firstDecorationReleased = CompletableDeferred<Unit>()
+        val secondDecorationStarted = CompletableDeferred<Unit>()
+        val secondDecorationReleased = CompletableDeferred<Unit>()
+        var decorationCalls = 0
+        suspend fun gatingGetNode(id: String?): Node {
+            when (++decorationCalls) {
+                1 -> {
+                    firstDecorationStarted.complete(Unit)
+                    firstDecorationReleased.await()
+                }
+
+                2 -> {
+                    secondDecorationStarted.complete(Unit)
+                    // Held until the first generation's snapshot has been asserted, so the second
+                    // generation cannot overwrite the presenter's state before it is checked.
+                    secondDecorationReleased.await()
+                }
+            }
+            return testNode(id)
+        }
+
+        val collector =
+            launch(Dispatchers.Default) {
+                repository
+                    .getMessagesFromPaged(contact, getNode = { gatingGetNode(it) })
+                    .cachedIn(cachingScope)
+                    .collect { presenter.collectFrom(it) }
+            }
+
+        suspend fun awaitSnapshot(texts: List<String>) {
+            withContext(Dispatchers.Default) {
+                withTimeout(5_000L) { presenter.snapshots.first { it.map { message -> message.text } == texts } }
+            }
+        }
+
+        try {
+            // The A generation's decoration starts while A is still the active database.
+            withContext(Dispatchers.Default) { withTimeout(5_000L) { firstDecorationStarted.await() } }
+
+            // Switch while the decoration is parked: its reply lookups must still resolve against
+            // the generation's own database, not against the now-active B's colliding parent.
+            dbProvider.switchTo(dbB)
+            firstDecorationReleased.complete(Unit)
+
+            // B's generation cannot start presenting before A's finished, so the snapshot is
+            // settled the moment the second decoration begins.
+            withContext(Dispatchers.Default) { withTimeout(5_000L) { secondDecorationStarted.await() } }
+            assertEquals(listOf("A reply", "A parent"), presenter.snapshots.value.map { it.text })
+            assertEquals(
+                "A parent",
+                presenter.snapshots.value.single { it.text == "A reply" }.originalMessage?.text,
+            )
+            secondDecorationReleased.complete(Unit)
+
+            awaitSnapshot(listOf("B reply", "B parent"))
+            assertEquals(
+                "B parent",
+                presenter.snapshots.value.single { it.text == "B reply" }.originalMessage?.text,
+            )
+
+            dbProvider.switchTo(dbA)
+            awaitSnapshot(listOf("A reply", "A parent"))
+            assertEquals(
+                "A parent",
+                presenter.snapshots.value.single { it.text == "A reply" }.originalMessage?.text,
+            )
+
+            collector.cancelAndJoin()
+            cachingJob.cancelAndJoin()
+        } finally {
+            // Releases a decoration still parked in a gate when an assertion above has failed,
+            // so no collector coroutine outlives the test on a failure path.
+            firstDecorationReleased.complete(Unit)
+            secondDecorationReleased.complete(Unit)
+            collector.cancel()
+            cachingJob.cancel()
+            dbB.close()
+            dbProvider.switchTo(dbA)
+        }
+    }
+
+    @Test
     fun `resendMessage keeps the row's uuid and timestamp and queues it under a fresh packet id`() =
         runTest(testDispatcher) {
             val failed = textPacket(id = 1, text = "original").copy(status = MessageStatus.ERROR)

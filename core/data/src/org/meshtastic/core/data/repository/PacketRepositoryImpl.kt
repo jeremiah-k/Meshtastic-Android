@@ -253,34 +253,44 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         contactKey: String,
         getNode: suspend (String?) -> Node,
         pagingSource: (PacketDao) -> PagingSource<Int, PacketEntity>,
-    ): Flow<PagingData<Message>> = dbManager.currentDb
-        .flatMapLatest { database ->
-            Pager(
-                config =
-                PagingConfig(
-                    pageSize = MESSAGES_PAGE_SIZE,
-                    enablePlaceholders = false,
-                    initialLoadSize = MESSAGES_PAGE_SIZE,
-                ),
-                // Capture the database; never poll currentDb.value here, or the pager stays latched on the
-                // database that was active when the flow was first collected.
-                pagingSourceFactory = { pagingSource(database.packetDao()) },
-            )
-                .flow
+    ): Flow<PagingData<Message>> = dbManager.currentDb.flatMapLatest { database ->
+        // Capture the database; never poll currentDb.value here, or the pager stays latched on the
+        // database that was active when the flow was first collected.
+        val dao = database.packetDao()
+        Pager(
+            config =
+            PagingConfig(
+                pageSize = MESSAGES_PAGE_SIZE,
+                enablePlaceholders = false,
+                initialLoadSize = MESSAGES_PAGE_SIZE,
+            ),
+            pagingSourceFactory = { pagingSource(dao) },
+        )
+            // Decoration lives inside the generation so reply parents come from the same database as
+            // the emission they decorate, even when an in-flight generation is still presenting
+            // after the active database has switched.
+            .flow
+            .map { pagingData -> decorateReplyParents(pagingData, dao, getNode, contactKey) }
+    }
+
+    private fun decorateReplyParents(
+        pagingData: PagingData<PacketEntity>,
+        dao: PacketDao,
+        getNode: suspend (String?) -> Node,
+        contactKey: String,
+    ): PagingData<Message> {
+        val cachedGetNode = memoize(getNode)
+        val replyCache = mutableMapOf<Int, PacketEntity?>()
+        return pagingData.map { packet ->
+            val message = packet.toMessage(cachedGetNode)
+            val replyId = message.replyId?.takeIf { it != 0 }
+            val originalMessage =
+                replyId
+                    ?.let { id -> replyCache.getOrPut(id) { getReplyParent(dao, id, contactKey) } }
+                    ?.toMessage(cachedGetNode)
+            if (originalMessage != null) message.copy(originalMessage = originalMessage) else message
         }
-        .map { pagingData ->
-            val cachedGetNode = memoize(getNode)
-            val replyCache = mutableMapOf<Int, PacketEntity?>()
-            pagingData.map { packet ->
-                val message = packet.toMessage(cachedGetNode)
-                val replyId = message.replyId?.takeIf { it != 0 }
-                val originalMessage =
-                    replyId
-                        ?.let { id -> replyCache.getOrPut(id) { getReplyParent(id, contactKey) } }
-                        ?.toMessage(cachedGetNode)
-                if (originalMessage != null) message.copy(originalMessage = originalMessage) else message
-            }
-        }
+    }
 
     override suspend fun updateMessageStatus(d: DataPacket, m: MessageStatus) {
         withContext(dispatchers.io) { dbManager.withDb { it.packetDao().updateMessageStatus(d, m) } }
@@ -371,8 +381,8 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
     override suspend fun getPacketByPersistedId(id: PersistedPacketId): DataPacket? =
         dbManager.withReadDb { it.packetDao().getPacketByPersistedId(id.myNodeNum, id.uuid) }?.data
 
-    private suspend fun getReplyParent(packetId: Int, contactKey: String) =
-        dbManager.withReadDb { it.packetDao().getPacketsByPacketIdAndContact(packetId, contactKey) }.singleOrNull()
+    private suspend fun getReplyParent(dao: PacketDao, packetId: Int, contactKey: String): PacketEntity? =
+        withContext(dispatchers.io) { dao.getPacketsByPacketIdAndContact(packetId, contactKey).singleOrNull() }
 
     private suspend fun batchGetReplyParents(
         dao: PacketDao,
