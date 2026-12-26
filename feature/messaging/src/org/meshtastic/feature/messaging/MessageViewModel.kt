@@ -237,21 +237,16 @@ class MessageViewModel(
 
     private val contactKeyForPagedMessages: MutableStateFlow<String?> = MutableStateFlow(null)
     private val pagedMessagesForContactKey: Flow<PagingData<Message>> =
-        combine(contactKeyForPagedMessages.filterNotNull(), _showFiltered, contactSettings) {
-                contactKey,
-                showFiltered,
-                settings,
-            ->
-            // If filtering is disabled for this contact, always include filtered messages
-            val filteringDisabled = settings[contactKey]?.filteringDisabled ?: false
-            val includeFiltered = showFiltered || filteringDisabled
-            contactKey to includeFiltered
+        combine(contactKeyForPagedMessages.filterNotNull(), _showFiltered) { contactKey, showFiltered ->
+            contactKey to showFiltered
         }
-            // Contact settings also carry the draft, read marker and mute state; only a change to what the query
-            // includes may replace the pager, or every draft save reloads the whole thread.
+            // The repository composes the effective filter from each database generation's own contact
+            // settings, so contact-settings updates never reach this chain: draft, read-marker and mute
+            // writes cannot replace the pager, and a database switch is handled by the repository's own
+            // active-database flow.
             .distinctUntilChanged()
-            .flatMapLatest { (contactKey, includeFiltered) ->
-                packetRepository.getMessagesFromPaged(contactKey, includeFiltered, ::getNode)
+            .flatMapLatest { (contactKey, showFiltered) ->
+                packetRepository.getMessagesFromPaged(contactKey, showFiltered, ::getNode)
             }
             .cachedIn(viewModelScope)
 

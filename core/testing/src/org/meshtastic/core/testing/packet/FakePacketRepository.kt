@@ -19,6 +19,8 @@ package org.meshtastic.core.testing.packet
 import androidx.paging.PagingData
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -459,10 +461,16 @@ class FakePacketRepository :
 
     override fun getMessagesFromPaged(
         contactKey: String,
-        includeFiltered: Boolean,
+        showFiltered: Boolean,
         getNode: suspend (String?) -> Node,
-    ): Flow<PagingData<Message>> =
-        getMessagesFrom(contactKey, includeFiltered = includeFiltered, getNode = getNode).map { PagingData.from(it) }
+    ): Flow<PagingData<Message>> = getContactSettings()
+        .map { settings -> showFiltered || (settings[contactKey]?.filteringDisabled ?: false) }
+        .distinctUntilChanged()
+        .flatMapLatest { includeFiltered ->
+            getMessagesFrom(contactKey, includeFiltered = includeFiltered, getNode = getNode).map {
+                PagingData.from(it)
+            }
+        }
 
     override suspend fun updateMessageStatus(d: DataPacket, m: MessageStatus) {
         updateFirstRowWithKey(d) { it.copy(packet = d.copy(status = m)) }

@@ -16,6 +16,8 @@
  */
 package org.meshtastic.core.data.repository
 
+import androidx.paging.PagingDataEvent
+import androidx.paging.PagingDataPresenter
 import androidx.paging.cachedIn
 import app.cash.turbine.test
 import kotlinx.coroutines.CompletableDeferred
@@ -26,6 +28,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -48,6 +53,7 @@ import org.meshtastic.proto.Data
 import org.meshtastic.proto.MeshPacket
 import org.meshtastic.proto.PortNum
 import org.meshtastic.proto.User
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -473,7 +479,7 @@ abstract class CommonPacketRepositoryTest {
         val collector =
             launch(Dispatchers.Default) {
                 repository
-                    .getMessagesFromPaged(contact, includeFiltered = false, getNode = ::testNode)
+                    .getMessagesFromPaged(contact, showFiltered = false, getNode = ::testNode)
                     .cachedIn(cachingScope)
                     .collectLatest { presenter.collectFrom(it) }
             }
@@ -621,6 +627,172 @@ abstract class CommonPacketRepositoryTest {
     }
 
     @Test
+    fun `switched database's first load applies its own filtering setting`() = runTest(testDispatcher) {
+        val contact = "0^all"
+        // A disables filtering for this contact, so its generation includes the filtered row.
+        repository.setContactFilteringDisabled(contact, true)
+        repository.savePacket(0, contact, textPacket(id = 1, text = "A normal"), 1L)
+        repository.savePacket(0, contact, textPacket(id = 2, text = "A filtered"), 2L, filtered = true)
+        val dbA = dbProvider.currentDb.value
+        val dbB = getInMemoryDatabaseBuilder().build()
+        dbProvider.switchTo(dbB)
+        // B keeps filtering enabled: B's first load must not show its filtered row on the previous
+        // database's effective filter, whatever the switch timing is.
+        repository.savePacket(0, contact, textPacket(id = 3, text = "B normal"), 1L)
+        repository.savePacket(0, contact, textPacket(id = 4, text = "B filtered"), 2L, filtered = true)
+        dbProvider.switchTo(dbA)
+
+        val cachingJob = Job()
+        val cachingScope = CoroutineScope(Dispatchers.Default + cachingJob)
+        val presenter = RecordingPresenter()
+        val collector =
+            launch(Dispatchers.Default) {
+                repository
+                    .getMessagesFromPaged(contact, showFiltered = false, getNode = ::testNode)
+                    .cachedIn(cachingScope)
+                    .collectLatest { presenter.collectFrom(it) }
+            }
+
+        suspend fun awaitEventCount(count: Int): List<List<Message>> = withContext(Dispatchers.Default) {
+            withTimeout(5_000L) { presenter.events.first { it.size >= count } }
+        }
+
+        try {
+            awaitEventCount(1)
+            assertEquals(listOf("A filtered", "A normal"), presenter.events.value.first().map { it.text })
+
+            dbProvider.switchTo(dbB)
+            assertEquals(listOf("B normal"), awaitEventCount(2).last().map { it.text })
+
+            dbProvider.switchTo(dbA)
+            assertEquals(listOf("A filtered", "A normal"), awaitEventCount(3).last().map { it.text })
+
+            collector.cancelAndJoin()
+            cachingJob.cancelAndJoin()
+        } finally {
+            collector.cancel()
+            cachingJob.cancel()
+            dbB.close()
+            dbProvider.switchTo(dbA)
+        }
+    }
+
+    @Test
+    fun `switched database's first load includes filtered rows when its setting disables filtering`() =
+        runTest(testDispatcher) {
+            val contact = "0^all"
+            // A keeps filtering enabled for this contact, so its generation hides the filtered row.
+            repository.savePacket(0, contact, textPacket(id = 1, text = "A normal"), 1L)
+            repository.savePacket(0, contact, textPacket(id = 2, text = "A filtered"), 2L, filtered = true)
+            val dbA = dbProvider.currentDb.value
+            val dbB = getInMemoryDatabaseBuilder().build()
+            dbProvider.switchTo(dbB)
+            // B disables filtering: its first load must include its filtered row on its own setting,
+            // not wait for a later recomputation to correct the previous database's filter.
+            repository.setContactFilteringDisabled(contact, true)
+            repository.savePacket(0, contact, textPacket(id = 3, text = "B normal"), 1L)
+            repository.savePacket(0, contact, textPacket(id = 4, text = "B filtered"), 2L, filtered = true)
+            dbProvider.switchTo(dbA)
+
+            val cachingJob = Job()
+            val cachingScope = CoroutineScope(Dispatchers.Default + cachingJob)
+            val presenter = RecordingPresenter()
+            val collector =
+                launch(Dispatchers.Default) {
+                    repository
+                        .getMessagesFromPaged(contact, showFiltered = false, getNode = ::testNode)
+                        .cachedIn(cachingScope)
+                        .collectLatest { presenter.collectFrom(it) }
+                }
+
+            suspend fun awaitEventCount(count: Int): List<List<Message>> = withContext(Dispatchers.Default) {
+                withTimeout(5_000L) { presenter.events.first { it.size >= count } }
+            }
+
+            try {
+                awaitEventCount(1)
+                assertEquals(listOf("A normal"), presenter.events.value.first().map { it.text })
+
+                dbProvider.switchTo(dbB)
+                assertEquals(listOf("B filtered", "B normal"), awaitEventCount(2).last().map { it.text })
+
+                dbProvider.switchTo(dbA)
+                assertEquals(listOf("A normal"), awaitEventCount(3).last().map { it.text })
+
+                collector.cancelAndJoin()
+                cachingJob.cancelAndJoin()
+            } finally {
+                collector.cancel()
+                cachingJob.cancel()
+                dbB.close()
+                dbProvider.switchTo(dbA)
+            }
+        }
+
+    @Test
+    fun `incidental contact settings keep the pager generation and the effective filter controls it`() =
+        runTest(testDispatcher) {
+            val contact = "0^all"
+            repository.savePacket(0, contact, textPacket(id = 1, text = "older"), 1L)
+            repository.savePacket(0, contact, textPacket(id = 2, text = "newer"), 2L)
+            repository.savePacket(0, contact, textPacket(id = 3, text = "hidden"), 3L, filtered = true)
+
+            val cachingJob = Job()
+            val cachingScope = CoroutineScope(Dispatchers.Default + cachingJob)
+            val presenter = PagingDataTestPresenter<Message>()
+            var generations = 0
+            val collector =
+                launch(Dispatchers.Default) {
+                    repository
+                        .getMessagesFromPaged(contact, showFiltered = false, getNode = ::testNode)
+                        .cachedIn(cachingScope)
+                        .collect {
+                            generations++
+                            presenter.collectFrom(it)
+                        }
+                }
+
+            suspend fun awaitSnapshot(texts: List<String>) {
+                withContext(Dispatchers.Default) {
+                    withTimeout(5_000L) { presenter.snapshots.first { it.map { message -> message.text } == texts } }
+                }
+            }
+
+            try {
+                awaitSnapshot(listOf("newer", "older"))
+                val beforeSettingsChanges = generations
+
+                // Draft, read-marker and mute writes re-emit the generation's contact settings without
+                // changing what the query includes, so they must not replace the pager or its content.
+                repository.setDraft(contact, "typed")
+                repository.setMuteUntil(listOf(contact), Long.MAX_VALUE)
+                repository.updateLastReadMessage(contact, messageUuid = 1L, lastReadTimestamp = 2L)
+                withContext(Dispatchers.Default) { delay(500L) }
+
+                assertEquals(
+                    beforeSettingsChanges,
+                    generations,
+                    "draft, read-marker and mute updates must not replace the pager",
+                )
+                assertEquals(listOf("newer", "older"), presenter.snapshots.value.map { it.text })
+
+                // A change to what the query includes still replaces the pager and its content.
+                repository.setContactFilteringDisabled(contact, true)
+                awaitSnapshot(listOf("hidden", "newer", "older"))
+                assertTrue(
+                    generations > beforeSettingsChanges,
+                    "an effective filter change must replace the pager",
+                )
+
+                collector.cancelAndJoin()
+                cachingJob.cancelAndJoin()
+            } finally {
+                collector.cancel()
+                cachingJob.cancel()
+            }
+        }
+
+    @Test
     fun `resendMessage keeps the row's uuid and timestamp and queues it under a fresh packet id`() =
         runTest(testDispatcher) {
             val failed = textPacket(id = 1, text = "original").copy(status = MessageStatus.ERROR)
@@ -688,6 +860,20 @@ abstract class CommonPacketRepositoryTest {
         val survivor = assertNotNull(unrelated)
         assertEquals("device B", repository.getPacketByPersistedId(survivor)?.text)
         assertEquals(MessageStatus.RECEIVED, repository.getPacketByPersistedId(survivor)?.status)
+    }
+
+    /**
+     * Records every presented page non-conflated, so the FIRST page of a generation is asserted directly and a wrong
+     * first page cannot hide behind a later, corrected one.
+     */
+    private class RecordingPresenter : PagingDataPresenter<Message>(EmptyCoroutineContext) {
+        private val _events = MutableStateFlow<List<List<Message>>>(emptyList())
+
+        val events: StateFlow<List<List<Message>>> = _events
+
+        override suspend fun presentPagingDataEvent(event: PagingDataEvent<Message>) {
+            _events.value = _events.value + listOf(snapshot().items)
+        }
     }
 
     private fun textPacket(id: Int, text: String) = DataPacket(

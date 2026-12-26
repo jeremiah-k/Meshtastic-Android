@@ -26,6 +26,7 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -244,10 +245,11 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
 
     override fun getMessagesFromPaged(
         contactKey: String,
-        includeFiltered: Boolean,
+        showFiltered: Boolean,
         getNode: suspend (String?) -> Node,
-    ): Flow<PagingData<Message>> =
-        pagedMessages(contactKey, getNode) { dao -> dao.getMessagesFromPaged(contactKey, includeFiltered) }
+    ): Flow<PagingData<Message>> = filteredPagedMessages(contactKey, showFiltered, getNode) { dao, includeFiltered ->
+        dao.getMessagesFromPaged(contactKey, includeFiltered)
+    }
 
     private fun pagedMessages(
         contactKey: String,
@@ -271,6 +273,40 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
             // after the active database has switched.
             .flow
             .map { pagingData -> decorateReplyParents(pagingData, dao, getNode, contactKey) }
+    }
+
+    private fun filteredPagedMessages(
+        contactKey: String,
+        showFiltered: Boolean,
+        getNode: suspend (String?) -> Node,
+        pagingSource: (PacketDao, Boolean) -> PagingSource<Int, PacketEntity>,
+    ): Flow<PagingData<Message>> = dbManager.currentDb.flatMapLatest { database ->
+        // Capture the database; never poll currentDb.value here, or the pager stays latched on the
+        // database that was active when the flow was first collected.
+        val dao = database.packetDao()
+        // The effective filter composes the screen's toggle with this generation's own contact
+        // settings: a switch never applies the previous database's filter to the new database's
+        // first load, and settings that do not change what the query includes (draft, read
+        // marker, mute) never replace the pager.
+        dao.getContactSettingsFlow(contactKey)
+            .map { settings -> showFiltered || (settings?.filteringDisabled ?: false) }
+            .distinctUntilChanged()
+            .flatMapLatest { includeFiltered ->
+                Pager(
+                    config =
+                    PagingConfig(
+                        pageSize = MESSAGES_PAGE_SIZE,
+                        enablePlaceholders = false,
+                        initialLoadSize = MESSAGES_PAGE_SIZE,
+                    ),
+                    pagingSourceFactory = { pagingSource(dao, includeFiltered) },
+                )
+                    // Decoration lives inside the generation so reply parents come from the same
+                    // database as the emission they decorate, even when an in-flight generation is
+                    // still presenting after the active database has switched.
+                    .flow
+                    .map { pagingData -> decorateReplyParents(pagingData, dao, getNode, contactKey) }
+            }
     }
 
     private fun decorateReplyParents(
