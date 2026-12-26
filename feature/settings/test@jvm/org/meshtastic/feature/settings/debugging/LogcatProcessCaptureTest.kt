@@ -17,11 +17,12 @@
 package org.meshtastic.feature.settings.debugging
 
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.SequenceInputStream
-import java.lang.ProcessBuilder
+import java.net.URI
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -88,9 +89,14 @@ class LogcatProcessCaptureTest {
 
     @Test
     fun `a timed-out capture destroys its child process`() {
-        val process = ProcessBuilder("sh", "-c", "exec sleep 30").redirectErrorStream(true).start()
+        val process = startSleepingChildJvm()
 
-        val result = runBoundedLogcatCapture(process, 1)
+        val result =
+            try {
+                runBoundedLogcatCapture(process, 1)
+            } finally {
+                process.destroyForcibly()
+            }
 
         assertTrue(result is LogcatProcessResult.TimedOut)
         assertFalse(process.isAlive, "a terminated capture's child must not outlive the capture")
@@ -687,6 +693,54 @@ private class SlowToDieProcess(private val outputText: String) : Process() {
     override fun getOutputStream(): OutputStream = error("unused by the capture")
 
     override fun getErrorStream(): InputStream = error("unused by the capture")
+}
+
+/**
+ * Starts a real child JVM running [LogcatSleeperForTest], so the timeout test exercises an operating-system process the
+ * way the capture does on a device. The executable is the running JVM's own `java`, by absolute path, which resolves
+ * identically on every desktop OS — a `sh -c` fixture fails on Windows before the capture ever starts. The child's
+ * classpath names the compiled sleeper class's own location plus the kotlin-stdlib jar the runner itself loaded
+ * (Kotlin's `main` needs it), so the child loads the sleeper however the runner put the test classes on the classpath.
+ * A child that cannot load the sleeper exits immediately and the test fails loudly on its timeout assertion instead of
+ * passing for the wrong reason.
+ */
+private fun startSleepingChildJvm(): Process {
+    val classpath =
+        listOf(
+            jarOrDirectory(LogcatSleeperForTest::class.java),
+            jarOrDirectory(kotlin.jvm.internal.Intrinsics::class.java),
+        )
+            .joinToString(File.pathSeparator)
+    val javaHome = System.getProperty("java.home") ?: throw IllegalStateException("java.home is unset")
+    val isWindows = System.getProperty("os.name")?.startsWith("Windows", ignoreCase = true) == true
+    val java = File(javaHome, "bin/java" + (if (isWindows) ".exe" else ""))
+    return ProcessBuilder(
+        listOf(java.absolutePath, "-cp", classpath, LogcatSleeperForTest::class.java.name, "60000"),
+    )
+        .redirectErrorStream(true)
+        .start()
+}
+
+/** The directory or jar a class was loaded from, for a child JVM's `-cp`. */
+private fun jarOrDirectory(cls: Class<*>): String {
+    val location =
+        cls.protectionDomain.codeSource?.location
+            ?: throw IllegalStateException("${cls.name} has no code source; cannot put it on a child's classpath")
+    return if (location.protocol == "jar") {
+        File(URI(location.path.removeSuffix("!/"))).absolutePath
+    } else {
+        File(location.toURI()).absolutePath
+    }
+}
+
+/** Child main for [startSleepingChildJvm]: sleeps for the requested milliseconds and writes nothing. */
+private class LogcatSleeperForTest {
+    companion object {
+        @JvmStatic
+        fun main(args: Array<String>) {
+            Thread.sleep(args.first().toLong())
+        }
+    }
 }
 
 /**
