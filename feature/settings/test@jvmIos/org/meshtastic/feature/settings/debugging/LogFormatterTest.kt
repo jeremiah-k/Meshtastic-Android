@@ -28,6 +28,7 @@ import org.meshtastic.proto.KeyVerificationNumberInform
 import org.meshtastic.proto.LockdownAuth
 import org.meshtastic.proto.ModuleConfig
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -46,6 +47,23 @@ class LogFormatterTest {
 
     private fun export(vararg logs: DebugViewModel.UiMeshLog): String =
         StringBuilder().also { formatLogsTo(it, logs.toList()) }.toString()
+
+    /**
+     * An okio rendering of an 83-byte synthetic serialised AdminMessage: 8 proto header bytes, the channel PSK, then 43
+     * filler bytes, so okio renders `[size=83 hex=<first 64 bytes>…]` with the key inside the rendered prefix.
+     */
+    private fun sizedPayloadRendering(): String = (
+        // proto header bytes, then the PSK, then filler bytes 0x00..0x2a
+        "1a3f080112391220" +
+            pskHex +
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a"
+        )
+        .decodeHex()
+        .toString()
+        .also { rendering ->
+            assertTrue(rendering.startsWith("[size=83 hex=1a3f080112391220$pskHex"), rendering)
+            assertTrue(rendering.endsWith("…]"), rendering)
+        }
 
     @Test
     fun `export suppresses payload hex in okio's truncated form`() {
@@ -73,6 +91,238 @@ class LogFormatterTest {
                 assertFalse(result.contains(pskHex), "key survived export for '$field'")
                 assertTrue(result.contains("want_response=true"), "later fields preserved for '$field'")
             }
+    }
+
+    @Test
+    fun `export suppresses a cut payload hex field through the end of the line`() {
+        // A capture whose writer is killed mid-line (timeout, torn-down pipe) or whose log entry hit the logger's
+        // per-entry payload cap exports the field without its closing bracket; the digits are still key material.
+        listOf(
+            "payload=[hex=$pskHex",
+            "payload: [size=75 hex=1a3f080112391220$pskHex",
+            "payload=[size=75 hex=1a3f08",
+            "payload=[size=75 hex=",
+            "payload=[size=75 hex=$pskHex…",
+        )
+            .forEach { field ->
+                val result = export(log("Data{portnum=ADMIN_APP, $field"))
+                assertFalse(result.contains(pskHex), "key survived export for cut field '$field'")
+                assertFalse(result.contains("1a3f08"), "partial key prefix survived export for cut field '$field'")
+                assertTrue(result.contains("portnum=ADMIN_APP"), "preceding structure kept for cut field '$field'")
+            }
+    }
+
+    @Test
+    fun `export suppresses a payload hex field byte-truncated inside the ellipsis`() {
+        // The capture's byte-level caps (a killed writer, the logger's per-entry payload cap) can cut the line
+        // inside the ellipsis' three UTF-8 bytes, and the capture's reader decodes the incomplete sequence into one
+        // replacement character, so the fragment ends `hex=<digits>` + U+FFFD with neither ellipsis nor bracket.
+        // Every byte prefix from `hex=` through the closing bracket must be suppressed: no key digit may survive.
+        val rendering = sizedPayloadRendering()
+        val line = "Data{portnum=ADMIN_APP, payload=$rendering, want_response=true"
+        val bytes = line.encodeToByteArray()
+        val hexStart = line.indexOf("hex=")
+        val digitsStart = hexStart + "hex=".length
+        val close = line.indexOf(']', digitsStart)
+
+        // Up to the bracket every character is one UTF-8 byte except the ellipsis (three bytes), so char indices
+        // there are byte offsets and the sweep runs over exact byte cut points.
+        var replacementCuts = 0
+        for (cut in hexStart..close + 1) {
+            val decoded = bytes.decodeToString(0, cut)
+            if (decoded.endsWith('\uFFFD')) replacementCuts++
+            val result = export(log(decoded))
+            assertFalse(result.contains(pskHex), "the key survived byte cut $cut ('…${decoded.takeLast(12)}')")
+            val keyDigitsKept = (cut - digitsStart - "1a3f080112391220".length).coerceIn(0, pskHex.length)
+            if (keyDigitsKept > 0) {
+                assertFalse(
+                    result.contains(pskHex.substring(0, keyDigitsKept)),
+                    "a $keyDigitsKept-digit key prefix survived byte cut $cut",
+                )
+                assertTrue(result.contains("payload=<suppressed>"), "byte cut $cut was not suppressed")
+            }
+            assertTrue(result.contains("portnum=ADMIN_APP"), "preceding structure lost at byte cut $cut")
+        }
+
+        // Exactly the two cuts inside the ellipsis' own bytes decode to a replacement character: the shape this
+        // regression exists for.
+        assertEquals(2, replacementCuts)
+        val full = export(log(line))
+        assertTrue(full.contains("payload=<suppressed>, want_response=true"), full)
+        assertFalse(full.contains(pskHex))
+    }
+
+    @Test
+    fun `export suppresses every byte cut of an unsized payload hex field`() {
+        // The same sweep without the size prefix: okio renders no ellipsis there, every cut is pure ASCII, and the
+        // digits run uninterrupted to the bracket. Odd-digit cuts and the empty cut are part of the sweep.
+        val line = "Data{portnum=ADMIN_APP, payload=[hex=$pskHex], want_response=true"
+        val bytes = line.encodeToByteArray()
+        val hexStart = line.indexOf("hex=")
+        val digitsStart = hexStart + "hex=".length
+        val close = line.indexOf(']', digitsStart)
+
+        for (cut in hexStart..close + 1) {
+            val decoded = bytes.decodeToString(0, cut)
+            assertFalse(decoded.endsWith('\uFFFD'), "an unsized rendering carries no multibyte character (cut $cut)")
+            val result = export(log(decoded))
+            assertFalse(result.contains(pskHex), "the key survived byte cut $cut")
+            val keyDigitsKept = (cut - digitsStart).coerceIn(0, pskHex.length)
+            if (keyDigitsKept > 0) {
+                assertFalse(
+                    result.contains(pskHex.substring(0, keyDigitsKept)),
+                    "a $keyDigitsKept-digit key prefix survived byte cut $cut",
+                )
+                assertTrue(result.contains("payload=<suppressed>"), "byte cut $cut was not suppressed")
+            }
+            assertTrue(result.contains("portnum=ADMIN_APP"), "preceding structure lost at byte cut $cut")
+        }
+
+        val full = export(log(line))
+        assertTrue(full.contains("payload=<suppressed>, want_response=true"), full)
+    }
+
+    @Test
+    fun `export suppresses a replacement-terminated cut field after a colon separator`() {
+        val line = "D/Mesh: Data{payload: ${sizedPayloadRendering()} want_response=true"
+        val cut = line.indexOf('…') + 1 // the ellipsis is the line's first multibyte character
+        val decoded = line.encodeToByteArray().decodeToString(0, cut)
+        assertTrue(decoded.endsWith('\uFFFD'), decoded.takeLast(12))
+
+        val result = export(log(decoded))
+        assertFalse(result.contains(pskHex))
+        assertTrue(result.contains("payload:<suppressed>"), "the field's own separator is kept")
+        assertTrue(result.contains("D/Mesh: Data{"), "preceding structure kept")
+    }
+
+    @Test
+    fun `export suppresses a second cut payload field and keeps the closed field's text`() {
+        val line = "Data{payload=[hex=00ab] name=X, payload=${sizedPayloadRendering()} name=Y"
+        val cut = line.indexOf('…') + 1
+        val decoded = line.encodeToByteArray().decodeToString(0, cut)
+        assertTrue(decoded.endsWith('\uFFFD'), decoded.takeLast(12))
+
+        val result = export(log(decoded))
+        assertFalse(result.contains(pskHex))
+        assertTrue(result.contains("payload=<suppressed> name=X"), "the closed field keeps its trailing text")
+        assertTrue(result.contains("payload=<suppressed>"), "the cut second field is suppressed")
+        assertFalse(result.contains("name=Y"), "text beyond the byte cut does not survive")
+    }
+
+    @Test
+    fun `appendLogcat suppresses a replacement-terminated cut field across a crlf boundary`() {
+        // The logger's per-entry payload cap truncates an entry at a byte count and logcat's newline follows, so
+        // the decoded replacement character sits at the end of a line with further lines behind it.
+        val text =
+            "06-26 10:00:00.000  1234  1234 D Mesh: closed payload=[hex=$pskHex] kept\r\n" +
+                "06-26 10:00:01.000  1234  1234 D Mesh: cut payload=${sizedPayloadRendering()}"
+        val cut = text.indexOf('…') + 1
+        val decoded = text.encodeToByteArray().decodeToString(0, cut)
+        assertTrue(decoded.endsWith('\uFFFD'), decoded.takeLast(12))
+
+        val out = StringBuilder()
+        appendLogcat(out, decoded)
+
+        val result = out.toString()
+        assertTrue(result.contains("closed payload=<suppressed> kept\n"), "the closed field keeps its trailing text")
+        assertTrue(result.contains("cut payload=<suppressed>\n"), "the cut line is suppressed and newline-terminated")
+        assertFalse(result.contains(pskHex))
+    }
+
+    @Test
+    fun `a replacement character away from the end of an unfinished field is not a rendering`() {
+        // A decoder emits at most one replacement character per cut, and only at the cut: away from the end of an
+        // unfinished field it is ordinary malformed text, and the line must keep it rather than gain a suppression.
+        listOf(
+            "Data{payload=[hex=zz\uFFFD",
+            "Data{payload=[hex=abc\uFFFDdef",
+            "Data{payload=[hex=abc\uFFFD]",
+            "Data{payload=[hex=abc\uFFFD\uFFFD",
+        )
+            .forEach { fragment -> assertEquals(fragment, sanitizeForExport(fragment), fragment) }
+    }
+
+    @Test
+    fun `a closed payload hex field keeps the text after it`() {
+        // The end-of-line fallback must not swallow a well-formed field's trailing diagnostics.
+        val result = export(log("Data{portnum=ADMIN_APP, payload=[hex=$pskHex] want_response=true}"))
+        assertTrue(result.contains("payload=<suppressed> want_response=true"))
+        assertFalse(result.contains(pskHex))
+    }
+
+    @Test
+    fun `appendLogcat suppresses a cut payload fragment and keeps neighbouring lines`() {
+        // The shape a real capture exports: a complete entry, the marker line, a complete entry, then a final
+        // fragment the killed writer never terminated. Every line still leaves the app newline-terminated.
+        val out = StringBuilder()
+        appendLogcat(
+            out,
+            "06-26 10:00:00.000  1234  1234 D Mesh: complete entry before the marker\n" +
+                "logcat capture failed: pid=42: logcat did not finish; its 5s wait expired or was interrupted, " +
+                "and termination was requested\n" +
+                "06-26 10:00:01.000  1234  1234 D Mesh: Data{portnum=ADMIN_APP, payload=[hex=$pskHex], name=X}\n" +
+                "06-26 10:00:02.000  1234  1234 D Mesh: Data{portnum=ADMIN_APP, payload=[hex=$pskHex",
+        )
+
+        val result = out.toString()
+        assertTrue(result.contains("===== App Logcat ====="))
+        assertTrue(result.contains("complete entry before the marker"), "the line before the marker is preserved")
+        assertTrue(result.contains("logcat capture failed: pid=42"), "the marker line is preserved")
+        assertTrue(result.contains("payload=<suppressed>, name=X"), "the closed field keeps its trailing field")
+        assertTrue(result.contains("payload=<suppressed>"), "the cut final fragment is suppressed")
+        assertFalse(result.contains(pskHex))
+        assertTrue(result.endsWith("\n"), "the export stays newline-terminated")
+    }
+
+    @Test
+    fun `the per-entry copy action suppresses a cut payload hex field`() {
+        val copied = formatLogEntryForCopy(log("Data{portnum=ADMIN_APP, payload=[size=75 hex=1a3f080112391220$pskHex"))
+        assertFalse(copied.contains(pskHex))
+        assertFalse(copied.contains("1a3f08"))
+        assertTrue(copied.contains("payload=<suppressed>"))
+    }
+
+    @Test
+    fun `on-screen redaction keeps its existing scope for payload fields`() {
+        // redactText (the viewer path) redacts keys, not payload bytes; the export-only suppression must not
+        // change what the device owner sees on their own screen.
+        assertEquals("D/x: payload=[hex=$pskHex", redactText("D/x: payload=[hex=$pskHex"))
+    }
+
+    @Test
+    fun `a malformed payload field without hex digits is left alone`() {
+        // The suppression is anchored: without hex digits and without the line's end there is no cut rendering,
+        // and the line must not be rewritten into a plausible-looking suppressed field.
+        val line = "Data{portnum=ADMIN_APP, payload=[hex=zz text}"
+        assertEquals(line, sanitizeForExport(line))
+    }
+
+    @Test
+    fun `appendLogcat keeps crlf neighbours as separate lines around a cut field`() {
+        // The sanitiser splits on CR, LF and CRLF before matching, so a cut field's suppression stops at its own
+        // line's end and the neighbouring lines cross no boundary.
+        val out = StringBuilder()
+        appendLogcat(
+            out,
+            "06-26 10:00:00.000  1234  1234 D Mesh: closed field payload=[hex=$pskHex] kept\r\n" +
+                "06-26 10:00:01.000  1234  1234 D Mesh: cut field payload=[hex=$pskHex",
+        )
+
+        assertEquals(
+            "\n===== App Logcat =====\n" +
+                "06-26 10:00:00.000  1234  1234 D Mesh: closed field payload=<suppressed> kept\n" +
+                "06-26 10:00:01.000  1234  1234 D Mesh: cut field payload=<suppressed>\n",
+            out.toString(),
+        )
+    }
+
+    @Test
+    fun `the per-entry copy path sanitises embedded multiline content line by line`() {
+        val copied =
+            formatLogEntryForCopy(
+                log("Data{payload=[hex=$pskHex] name=X\nData{payload=[hex=$pskHex"),
+            )
+        assertEquals("Data{payload=<suppressed> name=X\nData{payload=<suppressed>", copied)
     }
 
     @Test

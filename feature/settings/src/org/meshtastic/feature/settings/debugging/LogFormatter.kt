@@ -76,8 +76,19 @@ private val REDACT_REGEX = Regex("""(${redactedKeys.joinToString("|")}|$BARE_PIN
  * `[text=..]` is deliberately NOT matched here: that rendering only occurs for a valid-UTF-8 payload, i.e. message
  * content rather than key material, and its content is unbounded and unescaped so it cannot be delimited reliably. The
  * export warning discloses that message text is present.
+ *
+ * A rendering can also reach the sanitiser cut short of its closing bracket: the capture's writer can be killed
+ * mid-line (a timed-out or torn-down capture) and the logger's per-entry payload cap can truncate an entry whose hex
+ * field straddles it, leaving `…` and `]` unwritten. Such a fragment is recognised only through the end of its own line
+ * — an optional ellipsis followed by the bracket, or the end of the line itself — and is then suppressed to the line's
+ * end; a closed rendering still ends at its bracket and keeps any trailing text after it. A cut landing inside the
+ * ellipsis' own three UTF-8 bytes decodes, at the reader's replacement behaviour, to a single `�` at the fragment's
+ * end, so the line's end also accepts one replacement character directly after the hex digits; a replacement character
+ * anywhere else is ordinary malformed text and leaves the line alone. The sanitiser splits the text into lines first,
+ * so a match can never cross a line boundary, and a `hex=` prefix followed by non-hex characters is not a rendering and
+ * is left alone.
  */
-private val PAYLOAD_HEX_REGEX = Regex("""(payload)\s*([:=])\s*\[(?:size=\d+ )?hex=[0-9a-fA-F]*…?]""")
+private val PAYLOAD_HEX_REGEX = Regex("""(payload)\s*([:=])\s*\[(?:size=\d+ )?hex=[0-9a-fA-F]*(?:…?(?:\]|$)|�$)""")
 
 /** Builds a collision-free export file name, e.g. `meshtastic_logcat_20260701_143312.txt`. */
 internal fun timestampedExportName(prefix: String): String {
