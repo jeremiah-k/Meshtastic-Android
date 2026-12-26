@@ -20,14 +20,19 @@ import androidx.lifecycle.SavedStateHandle
 import app.cash.turbine.test
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import okio.ByteString.Companion.toByteString
 import org.meshtastic.core.model.DataPacket
+import org.meshtastic.core.model.Message
 import org.meshtastic.core.repository.ActiveConversationTracker
 import org.meshtastic.core.repository.ConnectionIdentity
 import org.meshtastic.core.repository.PersistedPacketId
@@ -42,6 +47,7 @@ import org.meshtastic.core.testing.message.FakeSendMessageUseCase
 import org.meshtastic.core.testing.node.FakeNodeManager
 import org.meshtastic.core.testing.node.FakeNodeRepository
 import org.meshtastic.core.testing.packet.FakePacketRepository
+import org.meshtastic.core.testing.paging.PagingDataTestPresenter
 import org.meshtastic.core.testing.platform.FakeMeshNotificationManager
 import org.meshtastic.core.testing.prefs.FakeCustomEmojiPrefs
 import org.meshtastic.core.testing.prefs.FakeFilterPrefs
@@ -228,6 +234,125 @@ class MessageViewModelTest {
     }
 
     @Test
+    fun draftPersistenceDoesNotRestartThePagedMessagesFlow() = runTest {
+        loadDraftAndAwait()
+        var pagingEmissions = 0
+        val collector =
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                viewModel.getMessagesFromPaged(draftContact).collect { pagingEmissions++ }
+            }
+        testDispatcher.scheduler.advanceUntilIdle()
+        val beforeDraft = pagingEmissions
+        assertTrue(beforeDraft >= 1, "collecting the paged messages starts a pager")
+
+        viewModel.setDraftMessage("typed")
+        testDispatcher.scheduler.advanceTimeBy(300L)
+        testDispatcher.scheduler.runCurrent()
+        eventually { assertTrue((draftContact to "typed") in packetRepository.draftWrites) }
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(
+            beforeDraft,
+            pagingEmissions,
+            "persisting a draft must not replace the pager and reload the message list",
+        )
+
+        packetRepository.setContactFilteringDisabled(draftContact, true)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertTrue(
+            pagingEmissions > beforeDraft,
+            "a change to whether filtered messages are included must replace the pager",
+        )
+        collector.cancel()
+    }
+
+    /** Presents the pager like production [androidx.paging.LazyPagingItems] and counts its PagingData generations. */
+    private fun TestScope.awaitPagedMessages(
+        contact: String,
+        presenter: PagingDataTestPresenter<Message>,
+        onPagingData: () -> Unit = {},
+    ) = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+        viewModel.getMessagesFromPaged(contact).collectLatest {
+            onPagingData()
+            presenter.collectFrom(it)
+        }
+    }
+
+    @Test
+    fun draftReadAndMuteSettingsKeepThePagerAndItsContent() = runTest {
+        packetRepository.seedPacket(PersistedPacketId(0, 1L), draftContact, textPacket("older"), receivedTime = 1L)
+        packetRepository.seedPacket(PersistedPacketId(0, 2L), draftContact, textPacket("newer"), receivedTime = 2L)
+        packetRepository.seedPacket(
+            PersistedPacketId(0, 3L),
+            draftContact,
+            textPacket("filtered"),
+            receivedTime = 3L,
+            filtered = true,
+        )
+        // The composer ignores draft edits until the stored value has been read back.
+        loadDraftAndAwait()
+
+        val presenter = PagingDataTestPresenter<Message>()
+        var pagingDataCount = 0
+        val collector = awaitPagedMessages(draftContact, presenter) { pagingDataCount++ }
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(listOf("newer", "older"), presenter.snapshots.value.map { it.text })
+        val beforeSettingsChanges = pagingDataCount
+
+        viewModel.setDraftMessage("typed")
+        testDispatcher.scheduler.advanceTimeBy(300L)
+        testDispatcher.scheduler.runCurrent()
+        eventually { assertTrue((draftContact to "typed") in packetRepository.draftWrites) }
+        packetRepository.updateLastReadMessage(draftContact, messageUuid = 1L, lastReadTimestamp = 2L)
+        packetRepository.setMuteUntil(listOf(draftContact), Long.MAX_VALUE)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(
+            beforeSettingsChanges,
+            pagingDataCount,
+            "draft, read-marker and mute updates must not replace the pager",
+        )
+        assertEquals(listOf("newer", "older"), presenter.snapshots.value.map { it.text })
+
+        // A change to what the query includes still replaces the pager and its content.
+        packetRepository.setContactFilteringDisabled(draftContact, true)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertTrue(
+            pagingDataCount > beforeSettingsChanges,
+            "an effective filter change must replace the pager",
+        )
+        assertEquals(listOf("filtered", "newer", "older"), presenter.snapshots.value.map { it.text })
+        collector.cancel()
+    }
+
+    @Test
+    fun contactKeyChangeReplacesThePagerContent() = runTest {
+        val otherContact = "0!87654321"
+        packetRepository.seedPacket(PersistedPacketId(0, 1L), draftContact, textPacket("a older"), receivedTime = 1L)
+        packetRepository.seedPacket(PersistedPacketId(0, 2L), draftContact, textPacket("a newer"), receivedTime = 2L)
+        packetRepository.seedPacket(PersistedPacketId(0, 3L), otherContact, textPacket("b only"), receivedTime = 1L)
+
+        val presenter = PagingDataTestPresenter<Message>()
+        val collector = awaitPagedMessages(draftContact, presenter)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(listOf("a newer", "a older"), presenter.snapshots.value.map { it.text })
+
+        viewModel.getMessagesFromPaged(otherContact)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(listOf("b only"), presenter.snapshots.value.map { it.text })
+
+        viewModel.getMessagesFromPaged(draftContact)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(listOf("a newer", "a older"), presenter.snapshots.value.map { it.text })
+
+        // Rows keep streaming live after a round trip between contacts.
+        packetRepository.seedPacket(PersistedPacketId(0, 4L), draftContact, textPacket("a live"), receivedTime = 3L)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(listOf("a live", "a newer", "a older"), presenter.snapshots.value.map { it.text })
+        collector.cancel()
+    }
+
+    @Test
     fun testClearDraftCancelsPendingPersistenceAndClearsImmediately() = runTest {
         loadDraftAndAwait()
         viewModel.setDraftMessage("pending")
@@ -392,6 +517,12 @@ class MessageViewModelTest {
     }
 
     private fun textPacket() = DataPacket(to = "0!12345678", bytes = null, dataType = 1)
+
+    private fun textPacket(text: String, to: String = "0!12345678") = DataPacket(
+        to = to,
+        bytes = text.encodeToByteArray().toByteString(),
+        dataType = 1,
+    )
 
     @Test
     fun testUnreadCount() = runTest {
