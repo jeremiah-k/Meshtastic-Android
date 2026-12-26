@@ -91,15 +91,16 @@ class LogcatProcessCaptureTest {
     fun `a timed-out capture destroys its child process`() {
         val process = startSleepingChildJvm()
 
-        val result =
-            try {
-                runBoundedLogcatCapture(process, 1)
-            } finally {
-                process.destroyForcibly()
-            }
+        try {
+            val result = runBoundedLogcatCapture(process, 1)
 
-        assertTrue(result is LogcatProcessResult.TimedOut)
-        assertFalse(process.isAlive, "a terminated capture's child must not outlive the capture")
+            // Observed before this test's own cleanup can stand in: the capture's termination request must have
+            // reaped the child while the capture ran, not after it returned.
+            assertTrue(result is LogcatProcessResult.TimedOut)
+            assertFalse(process.isAlive, "a terminated capture's child must not outlive the capture")
+        } finally {
+            process.destroyForcibly()
+        }
     }
 
     @Test
