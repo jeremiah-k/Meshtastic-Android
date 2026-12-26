@@ -16,23 +16,34 @@
  */
 package org.meshtastic.core.data.repository
 
+import androidx.paging.cachedIn
 import app.cash.turbine.test
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okio.ByteString.Companion.toByteString
 import org.meshtastic.core.database.entity.MyNodeEntity
+import org.meshtastic.core.database.getInMemoryDatabaseBuilder
 import org.meshtastic.core.di.CoroutineDispatchers
 import org.meshtastic.core.model.DataPacket
+import org.meshtastic.core.model.Message
 import org.meshtastic.core.model.MessageStatus
 import org.meshtastic.core.model.Node
 import org.meshtastic.core.repository.PersistedPacketId
 import org.meshtastic.core.testing.database.FakeDatabaseProvider
+import org.meshtastic.core.testing.paging.PagingDataTestPresenter
 import org.meshtastic.proto.Data
 import org.meshtastic.proto.MeshPacket
 import org.meshtastic.proto.PortNum
@@ -418,6 +429,64 @@ abstract class CommonPacketRepositoryTest {
             repository.savePacket(0, contact, textPacket(id = 2, text = "device B"), 2L)
             assertEquals(listOf("device B"), awaitItem().map { it.text })
             cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `getMessagesFromPaged follows the active database across a device switch`() = runTest(testDispatcher) {
+        val contact = "0^all"
+        val dbA = dbProvider.currentDb.value
+        repository.savePacket(0, contact, textPacket(id = 1, text = "device A"), 1L)
+        val dbB = getInMemoryDatabaseBuilder().build()
+
+        // Paging's producer pipeline never progresses on the virtual-time test scheduler: its loads complete on
+        // Room's own real query context (configureCommon's setQueryCoroutineContext), so the pager collection and
+        // every snapshot wait run on real dispatchers with bounded real-time awaits on the snapshots flow — the
+        // same reasoning as MessageViewModelTest's eventually helper — instead of pumping or polling the scheduler.
+        val cachingJob = Job()
+        val cachingScope = CoroutineScope(Dispatchers.Default + cachingJob)
+
+        val presenter = PagingDataTestPresenter<Message>()
+        val collector =
+            launch(Dispatchers.Default) {
+                repository
+                    .getMessagesFromPaged(contact, includeFiltered = false, getNode = ::testNode)
+                    .cachedIn(cachingScope)
+                    .collectLatest { presenter.collectFrom(it) }
+            }
+
+        suspend fun awaitSnapshot(texts: List<String>) {
+            withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    presenter.snapshots.first { it.map { message -> message.text } == texts }
+                }
+            }
+        }
+
+        try {
+            awaitSnapshot(listOf("device A"))
+
+            // Production keeps the old pool open across the switch, so B replaces A while A stays open: the first
+            // B snapshot is the empty new database, not A's rows.
+            dbProvider.switchTo(dbB)
+
+            awaitSnapshot(emptyList())
+
+            repository.savePacket(0, contact, textPacket(id = 2, text = "device B"), 2L)
+            awaitSnapshot(listOf("device B"))
+
+            repository.savePacket(0, contact, textPacket(id = 3, text = "device B live"), 3L)
+            awaitSnapshot(listOf("device B live", "device B"))
+
+            collector.cancelAndJoin()
+            cachingJob.cancelAndJoin()
+        } finally {
+            // Also runs when a snapshot await fails: the body job is already cancelled there, so plain cancel()
+            // stops the pager and collector without suspending, and both databases are handed back settled.
+            collector.cancel()
+            cachingJob.cancel()
+            dbB.close()
+            dbProvider.switchTo(dbA)
         }
     }
 
