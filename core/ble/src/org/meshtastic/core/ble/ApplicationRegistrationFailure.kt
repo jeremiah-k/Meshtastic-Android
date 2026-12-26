@@ -17,9 +17,9 @@
 package org.meshtastic.core.ble
 
 /**
- * Whether a scan start failed because Android refused to register this app's scanner. Kable surfaces that refusal only
- * as an [IllegalStateException] message — the platform sentence or the raw
- * `SCAN_FAILED_APPLICATION_REGISTRATION_FAILED` code — so the match is by anchor text, case-insensitively, and any
+ * Whether a scan start failed because Android refused to register this app's scanner. Android reports a numeric failure
+ * code; Kable surfaces the refusal as an [IllegalStateException] message carrying either the message fragment or the
+ * symbolic `SCAN_FAILED_APPLICATION_REGISTRATION_FAILED` name. The match is case-insensitive on either anchor, and any
  * other throwable type or wording stays unmatched.
  */
 fun Throwable.isApplicationRegistrationFailure(): Boolean = this is IllegalStateException &&

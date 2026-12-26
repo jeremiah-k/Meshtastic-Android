@@ -26,8 +26,9 @@ private const val MAX_CAUSE_DEPTH = 10
 /**
  * What a failed BLE session means to the user, or null when nothing actionable is known — the silent default every
  * other BLE failure keeps. Without it, a scanner registration refusal gives the reconnect loop's repeated failures no
- * explanation, so this failure alone names a reason on the reconnect path. The refusal sits on the platform exception
- * the SDK wrapped, so the cause chain gets walked with the same matcher the scanner classifies by.
+ * explanation, so this failure alone names a reason on the reconnect path. Kable surfaces Android's numeric failure
+ * code as an `IllegalStateException` message carrying the message fragment or the symbolic
+ * `SCAN_FAILED_APPLICATION_REGISTRATION_FAILED` name, and the walk applies the same matcher the scanner classifies by.
  */
 internal fun bleFailureReason(cause: MeshtasticException): TransportDisconnectReason? {
     var current: Throwable? = cause

@@ -23,10 +23,10 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
-// Kable distinguishes a scan-start registration refusal only by message text, so the classifier applies the same
-// anchors the scanner itself applies — the platform sentence and the raw error code, case-insensitively, on an
-// IllegalStateException — rather than one byte-exact sentence: a reconnect loop whose every attempt dies before a scan
-// starts must still name something the user can act on.
+// Android reports the scan-registration refusal as a numeric failure code; Kable surfaces it in an
+// IllegalStateException message carrying either the message fragment or the symbolic code name. The classifier
+// applies the same case-insensitive anchors as the scanner — not one byte-exact sentence — so a reconnect loop whose
+// every attempt dies before a scan starts still names something the user can act on.
 class BleFailureReasonTest {
 
     private val refusal = "Failed to start scan as app cannot be registered"
@@ -41,8 +41,8 @@ class BleFailureReasonTest {
 
     @Test
     fun `the scanner matcher's looser wording names the reason`() {
-        // The refusal's anchors match recased and padded copies, prefix variants, and Android's raw error code, just
-        // as they do in the scanner that surfaces the failure.
+        // The refusal's anchors match recased and padded copies, prefix variants, and the symbolic code name, just as
+        // they do in the scanner that surfaces the failure.
         listOf(
             "7: SCAN_FAILED_APPLICATION_REGISTRATION_FAILED",
             "Failed to start scan as APP CANNOT BE REGISTERED",
@@ -87,7 +87,7 @@ class BleFailureReasonTest {
 
     @Test
     fun `a refusal on another throwable type stays unclassified`() {
-        // The matcher trusts IllegalStateException alone, so the same sentence on any other throwable — a plain
+        // The matcher trusts IllegalStateException alone, so the same message on any other throwable — a plain
         // RuntimeException, or the transport failure carrying it as its own message — is not evidence of the refusal.
         assertNull(bleFailureReason(MeshtasticException.Transport("scan failed", RuntimeException(refusal))))
         assertNull(bleFailureReason(MeshtasticException.Transport(refusal)))
