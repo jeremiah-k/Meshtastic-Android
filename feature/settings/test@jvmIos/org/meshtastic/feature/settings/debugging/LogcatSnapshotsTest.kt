@@ -113,7 +113,13 @@ class LogcatSnapshotsTest {
         val newest = CompletableDeferred<LogcatCapture>()
         // The gates pair with the refreshes in start order: the first refresh reads `first`.
         val gates = ArrayDeque(listOf(first, superseded, newest))
-        val snapshots = LogcatSnapshots(backgroundScope) { gates.removeFirst().await() }
+        val snapshots =
+            LogcatSnapshots(backgroundScope) {
+                // NonCancellable lets the superseded capture finish after its cancellation, the way the blocking
+                // read on the I/O dispatcher does: the late completion must reach the publish decision itself, or
+                // the held snapshot passes on the cancellation instead of the newest-ticket check.
+                withContext(NonCancellable) { gates.removeFirst().await() }
+            }
 
         snapshots.refresh()
         runCurrent()
