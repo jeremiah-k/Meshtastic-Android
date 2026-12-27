@@ -239,6 +239,20 @@ private fun MessageListPagedContent(
             }
         }
 
+    // A generation swap (a send, a status write) restarts the presented load states while the previous items
+    // stay on screen. The end boundary paging proved is remembered for the row it was proven for, so the
+    // separator of the row that still ends the list survives the swap; a window whose end was never proven
+    // gains no boundary at all. The contact key scopes the memory to the conversation on screen.
+    var provenEndOfPaginationUuid by remember(state.contactKey) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(state.messages, state.contactKey) {
+        snapshotFlow {
+            state.messages.itemSnapshotList.lastOrNull()?.uuid to state.messages.loadState.append.endOfPaginationReached
+        }
+            .collect { (lastUuid, endReached) ->
+                if (endReached && lastUuid != null) provenEndOfPaginationUuid = lastUuid
+            }
+    }
+
     // Disable animations during scroll to prevent jank/stutter
     val enableAnimations by remember { derivedStateOf { !listState.isScrollInProgress } }
 
@@ -288,12 +302,18 @@ private fun MessageListPagedContent(
                     val itemModifier = if (enableAnimations) Modifier.animateItem() else Modifier
                     // The separator belongs above the first message of each local day. At the top of the loaded
                     // range there is no older message to compare against, so only label it once paging has
-                    // confirmed there is nothing older — otherwise the label would move as pages arrive.
+                    // confirmed there is nothing older — otherwise the label would move as pages arrive. While a
+                    // swap reloads, the proved end boundary keeps the label on the row it was proven for, so a
+                    // settled label does not blink off and back on every generation swap.
                     val startsNewDay =
                         if (visuallyPrevMessage != null) {
                             !isSameLocalDay(visuallyPrevMessage.displayTime, message.displayTime)
                         } else {
-                            state.messages.loadState.append.endOfPaginationReached
+                            state.messages.loadState.append.endOfPaginationReached ||
+                                (
+                                    state.messages.loadState.refresh is LoadState.Loading &&
+                                        provenEndOfPaginationUuid == message.uuid
+                                    )
                         }
 
                     // One layout with or without the labels: they come and go as pages reload, and a row that changed
