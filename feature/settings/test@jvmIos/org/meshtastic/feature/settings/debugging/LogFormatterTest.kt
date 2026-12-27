@@ -509,6 +509,69 @@ class LogFormatterTest {
     }
 
     @Test
+    fun `a cut admin key list redacts the rest of its line`() {
+        // A capture's writer can be killed mid-list, leaving it without its outer closing bracket. The closed-list
+        // shape then fails to parse and the single-value fallback ends at the first comma or inner bracket — every
+        // rendering behind that point is still key material, so the line's remainder is redacted to its end.
+        listOf(
+            "admin_key=[[$adminKeyOneHex], [hex=$adminKeyTwoHex",
+            "admin_key=[[$adminKeyOneHex], [hex=$adminKeyTwoHex]",
+            "admin_key=[[$adminKeyOneHex], [text=channel secret]",
+            "admin_key=[[$adminKeyOneHex], [text=a]b], [hex=$adminKeyTwoHex",
+        )
+            .forEach { field ->
+                val result = sanitizeForExport("02-13 10:00:00.123  4321  4321 W Sec: $field")
+                assertFalse(result.contains(adminKeyOneHex), "key survived for cut list '$field'")
+                assertFalse(result.contains(adminKeyTwoHex), "second key survived for cut list '$field'")
+                assertFalse(result.contains("secret"), "text key survived for cut list '$field'")
+                assertTrue(result.contains("admin_key=<redacted>"), "field name kept for cut list '$field'")
+            }
+    }
+
+    @Test
+    fun `a closed admin key list keeps its suffix while a cut one does not`() {
+        val closed =
+            sanitizeForExport(
+                "02-13 10:00:00.123  4321  4321 W Sec: " +
+                    "admin_key=[[$adminKeyOneHex], [hex=$adminKeyTwoHex]] is_managed=false",
+            )
+        assertFalse(closed.contains(adminKeyOneHex))
+        assertFalse(closed.contains(adminKeyTwoHex))
+        assertTrue(closed.contains("admin_key=<redacted> is_managed=false"), closed)
+
+        val mixed =
+            sanitizeForExport(
+                "02-13 10:00:00.123  4321  4321 W Sec: " +
+                    "admin_key=[[$adminKeyOneHex], [text=channel secret]] is_managed=false",
+            )
+        assertFalse(mixed.contains(adminKeyOneHex))
+        assertFalse(mixed.contains("secret"))
+        assertTrue(mixed.contains("admin_key=<redacted> is_managed=false"), mixed)
+    }
+
+    @Test
+    fun `appendLogcat redacts a cut admin key list line and keeps its marker and neighbours`() {
+        val out = StringBuilder()
+        appendLogcat(
+            out,
+            "06-26 10:00:00.000  1234  1234 D Mesh: complete entry before the marker\n" +
+                "logcat capture failed: pid=42: the capture's reader did not finish; " +
+                "the entries below may be truncated\n" +
+                "06-26 10:00:01.000  1234  1234 W Sec: " +
+                "admin_key=[[$adminKeyOneHex], [hex=$adminKeyTwoHex",
+        )
+
+        val result = out.toString()
+        assertTrue(result.contains("===== App Logcat ====="))
+        assertTrue(result.contains("complete entry before the marker"), "the line before the marker is preserved")
+        assertTrue(result.contains("logcat capture failed: pid=42"), "the marker line is preserved")
+        assertTrue(result.contains("admin_key=<redacted>"), "the cut list's line is redacted to its end")
+        assertFalse(result.contains(adminKeyOneHex))
+        assertFalse(result.contains(adminKeyTwoHex))
+        assertTrue(result.endsWith("\n"), "the export stays newline-terminated")
+    }
+
+    @Test
     fun `wifi password with quotes and commas is redacted whole`() {
         val config =
             Config.Builder()
