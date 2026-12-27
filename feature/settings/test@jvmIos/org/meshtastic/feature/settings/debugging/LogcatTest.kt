@@ -59,6 +59,10 @@ class LogcatTest {
     fun `logcatLineLevel ignores a priority-shaped fragment in a continuation line`() {
         assertNull(logcatLineLevel("    E/Foo: continuation"))
         assertNull(logcatLineLevel("    I/O error opening socket"))
+        // A header-shaped fragment behind real content is not a header either: only the line start can carry the
+        // priority, in either capture format, and a dropped line-start anchor would read both fragments.
+        assertNull(logcatLineLevel("pinned 01-02 03:04:05.678 E/Foo: quoted time-format line"))
+        assertNull(logcatLineLevel("replay: 02-13 10:00:00.123  4321  4321 E Mesh: quoted threadtime line"))
     }
 
     @Test
