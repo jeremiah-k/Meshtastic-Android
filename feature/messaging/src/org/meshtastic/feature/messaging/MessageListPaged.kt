@@ -215,6 +215,18 @@ internal fun MessageListPaged(
 /** The reactions a dialog acts on, captured with the token of the row they were displayed under. */
 private data class ReactionDialogTarget(val reactions: List<Reaction>, val source: DatabaseSource?)
 
+/** What the presented paging state proves about the oldest row of the loaded window. */
+private sealed interface OldestBoundaryState {
+    /** A refresh swap holds the previous rows on screen: keep the boundary proven before the swap. */
+    data object RefreshLoading : OldestBoundaryState
+
+    /** The settled window's end is not proven, so its oldest row must carry no boundary. */
+    data object Unproven : OldestBoundaryState
+
+    /** The settled window's end is proven for the row identified by [uuid] and [source]. */
+    data class Proven(val uuid: Long, val source: DatabaseSource?) : OldestBoundaryState
+}
+
 /**
  * The delivery-status dialog for the clicked row. It re-resolves the live row so an ack landing while the dialog is
  * open updates its status and relay — matched on uuid AND the captured row's token, so a colliding row from another
@@ -272,6 +284,35 @@ private fun MessageListPagedContent(
             }
         }
 
+    // A generation swap (a send, a status write) restarts the presented load states while the previous items
+    // stay on screen. Remember the oldest boundary paging proved — scoped to the contact, row uuid, and database
+    // source it was proven for — so the separator of the row that still ends the list survives the swap. A
+    // window whose end was never proven (an initial load, or a partial window with older pages pending) retains
+    // nothing; a settled window that loses its proven end clears the memory so a later swap cannot revive it.
+    var provenOldest by remember(state.contactKey) { mutableStateOf<OldestBoundaryState.Proven?>(null) }
+    LaunchedEffect(state.messages, state.contactKey) {
+        snapshotFlow {
+            val messages = state.messages
+            if (messages.loadState.refresh is LoadState.Loading) {
+                OldestBoundaryState.RefreshLoading
+            } else {
+                val oldest = messages.itemSnapshotList.lastOrNull()
+                if (messages.loadState.append.endOfPaginationReached && oldest != null) {
+                    OldestBoundaryState.Proven(oldest.uuid, oldest.source)
+                } else {
+                    OldestBoundaryState.Unproven
+                }
+            }
+        }
+            .collect { boundary ->
+                when (boundary) {
+                    OldestBoundaryState.RefreshLoading -> Unit
+                    OldestBoundaryState.Unproven -> provenOldest = null
+                    is OldestBoundaryState.Proven -> provenOldest = boundary
+                }
+            }
+    }
+
     // Disable animations during scroll to prevent jank/stutter
     val enableAnimations by remember { derivedStateOf { !listState.isScrollInProgress } }
 
@@ -325,12 +366,21 @@ private fun MessageListPagedContent(
                     val itemModifier = if (enableAnimations) Modifier.animateItem() else Modifier
                     // The separator belongs above the first message of each local day. At the top of the loaded
                     // range there is no older message to compare against, so only label it once paging has
-                    // confirmed there is nothing older — otherwise the label would move as pages arrive.
+                    // confirmed there is nothing older — otherwise the label would move as pages arrive. While a
+                    // refresh swap holds the previous rows on screen, only the row the oldest boundary was proven
+                    // for — same row uuid and database source on the contact on screen — keeps its label; any
+                    // other row gains none.
+                    val provenOldestRow = provenOldest
                     val startsNewDay =
                         if (visuallyPrevMessage != null) {
                             !isSameLocalDay(visuallyPrevMessage.displayTime, message.displayTime)
                         } else {
-                            state.messages.loadState.append.endOfPaginationReached
+                            state.messages.loadState.append.endOfPaginationReached ||
+                                (
+                                    state.messages.loadState.refresh is LoadState.Loading &&
+                                        provenOldestRow?.uuid == message.uuid &&
+                                        provenOldestRow?.source == message.source
+                                    )
                         }
 
                     // One layout with or without the labels: they come and go as pages reload, and a row that changed
