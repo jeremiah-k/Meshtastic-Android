@@ -97,7 +97,7 @@ class MessageListPublicationScopeTest {
         chat.publish(listOf(message(1, sourceA, emojis = listOf(ownReaction()))))
         val sent = mutableListOf<Pair<String, Int>>()
         val published = mutableStateOf<DatabaseSource?>(sourceA)
-        show(chat, published) { emoji, id -> sent += emoji to id }
+        show(chat, published) { emoji, id, _ -> sent += emoji to id }
         chat.finishReload()
 
         onNodeWithText(EMOJI).performClick()
@@ -197,7 +197,7 @@ class MessageListPublicationScopeTest {
         chat: Chat,
         published: MutableState<DatabaseSource?>,
         firstUnread: Long? = null,
-        onSendReaction: (String, Int) -> Unit = { _, _ -> },
+        onSendReaction: (String, Int, DatabaseSource?) -> Unit = { _, _, _ -> },
     ) = setContent {
         MaterialTheme {
             MessageListPaged(
