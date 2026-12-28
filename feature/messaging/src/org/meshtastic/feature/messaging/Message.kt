@@ -184,10 +184,13 @@ fun MessageScreen(
     val homoglyphEncodingEnabled by viewModel.homoglyphEncodingEnabled.collectAsStateWithLifecycle(initialValue = false)
 
     // UI State managed within this Composable
-    var replyingToPacketId by rememberSaveable { mutableStateOf<Int?>(null) }
     var sharedContact by rememberSaveable { mutableStateOf<Node?>(null) }
 
     val messageSource by viewModel.messageSource.collectAsStateWithLifecycle()
+
+    // The reply target is screen-lifetime state holding (packetId, row token) — never a bare packet id that a
+    // database switch could silently re-resolve against a replacement row (see MessageReplyTarget).
+    val replyTarget = remember { MessageReplyTarget() }
 
     // Screen-lifetime selection flow (see MessageSelectionUi): the selection and the dialog acting on it are
     // screen-lifetime state — a process restart starts clean instead of re-adopting rows a fresh process never
@@ -199,6 +202,10 @@ fun MessageScreen(
             messageSource = messageSource,
             deleteMessages = viewModel::deleteMessages,
         )
+
+    // One publication invalidates every captured reply target, the same way it drops the selection: a different
+    // database's rows reuse local ids, so nothing captured before the switch may survive it.
+    LaunchedEffect(messageSource) { replyTarget.onSourcePublished(messageSource) }
     val messageInputState = rememberTextFieldState(message)
     val showQuickChat by viewModel.showQuickChat.collectAsStateWithLifecycle()
     val showFullMessageTimestamps by viewModel.showFullMessageTimestamps.collectAsStateWithLifecycle()
@@ -281,12 +288,15 @@ fun MessageScreen(
 
     var hasPerformedInitialScroll by rememberSaveable(contactKey) { mutableStateOf(false) }
 
-    // Find the index of the first unread message in the paged list
+    // Find the index of the first unread message in the paged list, over rows the published token supplied: the
+    // anchor uuid is only unique within one database, so a stale generation's row must not take the scroll.
     val firstUnreadIndex by
-        remember(pagedMessages.itemCount, firstUnreadMessageUuid) {
+        remember(pagedMessages.itemCount, firstUnreadMessageUuid, messageSource) {
             derivedStateOf {
                 firstUnreadMessageUuid?.let { uuid ->
-                    pagedMessages.itemSnapshotList.indexOfFirst { it?.uuid == uuid }.takeIf { it != -1 }
+                    pagedMessages.itemSnapshotList
+                        .indexOfFirst { it?.uuid == uuid && it?.source == messageSource }
+                        .takeIf { it != -1 }
                 }
             }
         }
@@ -298,6 +308,7 @@ fun MessageScreen(
         pagedMessages.itemCount,
         hasUnreadMessages,
         firstUnreadMessageUuid,
+        messageSource,
     ) {
         if (hasPerformedInitialScroll || pagedMessages.itemCount == 0) return@LaunchedEffect
         if (hasUnreadMessages == null) return@LaunchedEffect // Wait for DB state to initialize
@@ -322,10 +333,17 @@ fun MessageScreen(
         }
     }
 
-    // Scroll to the current search result when navigating prev/next
-    LaunchedEffect(currentSearchResult) {
-        val targetUuid = currentSearchResult?.uuid ?: return@LaunchedEffect
-        val index = pagedMessages.itemSnapshotList.indexOfFirst { it?.uuid == targetUuid }
+    // Scroll to the current search result when navigating prev/next. The captured row names its own database: a
+    // result captured before a switch must not scroll to a replacement row that reused its uuid, so both the
+    // captured token and the matched row's token must equal the published one.
+    // messageSource is a key: the guard can reject a result whose token is ahead of the publication (or behind it),
+    // so the publication itself must restart the effect once the two agree — the captured result alone does not
+    // change again at that point.
+    LaunchedEffect(currentSearchResult, messageSource) {
+        val target = currentSearchResult ?: return@LaunchedEffect
+        if (target.source != messageSource) return@LaunchedEffect
+        val index =
+            pagedMessages.itemSnapshotList.indexOfFirst { it?.uuid == target.uuid && it?.source == target.source }
         if (index != -1) {
             listState.animateScrollToItem(index)
         }
@@ -356,8 +374,11 @@ fun MessageScreen(
             fun handle(event: MessageScreenEvent) {
                 when (event) {
                     is MessageScreenEvent.SendMessage -> {
-                        viewModel.sendMessage(event.text, contactKey, event.replyingToPacketId)
-                        if (event.replyingToPacketId != null) replyingToPacketId = null
+                        // Resolve the reply at action time: a target superseded by a database switch is refused
+                        // (packetId reads null), so the reply can never attach to a replacement row.
+                        val replyId = replyTarget.packetId
+                        viewModel.sendMessage(event.text, contactKey, replyId)
+                        if (replyId != null) replyTarget.clear()
                         messageInputState.clearText()
                         viewModel.clearDraftMessage()
                     }
@@ -396,9 +417,16 @@ fun MessageScreen(
     sharedContact?.let { contact -> ShareContactDialog(contact = contact, onDismiss = { sharedContact = null }) }
 
     val originalMessage by
-        remember(replyingToPacketId, pagedMessages.itemCount) {
+        remember(pagedMessages.itemCount) {
             derivedStateOf {
-                replyingToPacketId?.let { id -> pagedMessages.itemSnapshotList.firstOrNull { it?.packetId == id } }
+                // Match the snippet on packet id AND the captured row token, so a colliding row from another
+                // database never shows up as the reply's snippet.
+                val targetPacketId = replyTarget.packetId
+                targetPacketId?.let { id ->
+                    pagedMessages.itemSnapshotList.firstOrNull {
+                        it?.packetId == id && it?.source == replyTarget.source
+                    }
+                }
             }
         }
 
@@ -468,7 +496,7 @@ fun MessageScreen(
                     }
                     ReplySnippet(
                         originalMessage = originalMessage,
-                        onClearReply = { replyingToPacketId = null },
+                        onClearReply = { replyTarget.clear() },
                         ourNode = ourNode,
                     )
                     MessageInput(
@@ -479,7 +507,7 @@ fun MessageScreen(
                         onSendMessage = {
                             val messageText = messageInputState.text.toString().trim { it.isWhitespace() }
                             if (messageText.isNotEmpty()) {
-                                onEvent(MessageScreenEvent.SendMessage(messageText, replyingToPacketId))
+                                onEvent(MessageScreenEvent.SendMessage(messageText))
                             }
                         },
                     )
@@ -500,6 +528,7 @@ fun MessageScreen(
                     messages = pagedMessages,
                     selection = selectionUi.selection,
                     contactKey = contactKey,
+                    messageSource = messageSource,
                     firstUnreadMessageUuid = firstUnreadMessageUuid,
                     hasUnreadMessages = hasUnreadMessages == true,
                     filteredCount = filteredCount,
@@ -531,7 +560,7 @@ fun MessageScreen(
                     onResendMessage = { message ->
                         viewModel.resendMessage(message.uuid, contactKey, message.source)
                     },
-                    onReply = { message -> if (!isRetiredChannel) replyingToPacketId = message?.packetId },
+                    onReply = { message -> if (!isRetiredChannel) replyTarget.set(message) },
                     onTranslate = { onEvent(MessageScreenEvent.TranslateMessage(it)) },
                     onToggleTranslation = { onEvent(MessageScreenEvent.ToggleShowTranslated(it)) },
                 ),
