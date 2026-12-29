@@ -18,6 +18,6 @@ package org.meshtastic.core.repository
 
 /** Interface for managing background workers for mesh-related tasks. */
 interface MeshWorkerManager {
-    /** Enqueues a worker to send a specific packet. */
-    fun enqueueSendMessage(persistedId: PersistedPacketId)
+    /** Enqueues a worker to send a specific packet, optionally bound to its originating storage trust token. */
+    fun enqueueSendMessage(persistedId: PersistedPacketId, ownerToken: String? = null)
 }

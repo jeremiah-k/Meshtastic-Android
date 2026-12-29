@@ -213,6 +213,8 @@ class MeshConnectionManagerImplTest {
         advanceUntilIdle()
 
         assertEquals(listOf(packetId), workerManager.enqueuedSendMessages)
+        assertEquals(1, workerManager.enqueuedSendOwners.size)
+        assertTrue(!workerManager.enqueuedSendOwners.single().isNullOrEmpty())
     }
 
     @Test

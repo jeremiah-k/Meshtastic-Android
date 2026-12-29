@@ -28,5 +28,8 @@ import org.meshtastic.core.repository.PersistedPacketId
 @ContributesBinding(AppScope::class)
 class WorkManagerMessageQueue(private val workerManager: MeshWorkerManager) : MessageQueue {
 
-    override suspend fun enqueue(persistedId: PersistedPacketId) = workerManager.enqueueSendMessage(persistedId)
+    override suspend fun enqueue(persistedId: PersistedPacketId, ownerToken: String?) {
+        if (ownerToken.isNullOrEmpty()) return
+        workerManager.enqueueSendMessage(persistedId, ownerToken)
+    }
 }
