@@ -26,6 +26,7 @@ import org.meshtastic.core.database.entity.Packet
 import org.meshtastic.core.database.entity.ReactionEntity
 import org.meshtastic.core.database.getInMemoryDatabaseBuilder
 import org.meshtastic.core.model.DataPacket
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.model.MessageStatus
 import org.meshtastic.core.model.NodeAddress
 import org.meshtastic.proto.Data
@@ -183,6 +184,81 @@ abstract class CommonPacketDaoTest {
 
         packetDao.setPinned(listOf(contactKey), pinned = false)
         assertEquals(false, packetDao.getContactSettings(contactKey)?.pinned)
+    }
+
+    @Test
+    fun testClearDraftMatchingRetiresOnlyTheSubmittedText() = runTest {
+        createDb()
+        val contactKey = testContactKeys.first()
+        packetDao.setDraft(contactKey, "submitted draft")
+
+        packetDao.clearDraftMatching(contactKey, "different text")
+        assertEquals("submitted draft", packetDao.getDraft(contactKey), "a mismatching query clears nothing")
+
+        packetDao.clearDraftMatching(contactKey, "submitted draft")
+        assertEquals("", packetDao.getDraft(contactKey))
+
+        // A conversation with no settings row is a no-op that creates nothing.
+        packetDao.clearDraftMatching("9!nosuchcontact", "")
+        assertNull(packetDao.getContactSettings("9!nosuchcontact"))
+    }
+
+    @Test
+    fun testInsertQueuedAndClearMatchingDraftRetiresPriorPersistedAndPreservesUnrelated() = runTest {
+        createDb()
+        val contactKey = testContactKeys.first()
+        fun queuedPacket(packetId: Int) = Packet(
+            uuid = 0L,
+            myNodeNum = myNodeNum,
+            port_num = PortNum.TEXT_MESSAGE_APP.value,
+            contact_key = contactKey,
+            received_time = nowMillis + packetId,
+            read = true,
+            packetId = packetId,
+            data =
+            DataPacket(
+                to = NodeAddress.ID_BROADCAST,
+                bytes = "sent $packetId".encodeToByteArray().toByteString(),
+                dataType = PortNum.TEXT_MESSAGE_APP.value,
+                id = packetId,
+                status = MessageStatus.QUEUED,
+            ),
+        )
+
+        packetDao.setDraft(contactKey, "old stored")
+        val priorUuid =
+            packetDao.insertQueuedAndClearMatchingDraft(
+                queuedPacket(9001),
+                contactKey,
+                DraftClear("new sent", priorStoredDraft = "old stored"),
+            )
+        assertEquals(
+            "",
+            packetDao.getDraft(contactKey),
+            "the admitted send retires the positively known prior persisted draft in its own transaction",
+        )
+        assertNotNull(packetDao.getPacketByPersistedId(myNodeNum, priorUuid))
+
+        packetDao.setDraft(contactKey, "unrelated stored")
+        val mismatchUuid =
+            packetDao.insertQueuedAndClearMatchingDraft(
+                queuedPacket(9002),
+                contactKey,
+                DraftClear("new sent", priorStoredDraft = "old stored"),
+            )
+        assertEquals(
+            "unrelated stored",
+            packetDao.getDraft(contactKey),
+            "a stored draft the submission never observed is preserved",
+        )
+        assertNotNull(packetDao.getPacketByPersistedId(myNodeNum, mismatchUuid))
+
+        packetDao.setDraft(contactKey, "old stored")
+        val invalidated = DraftClear("new sent", priorStoredDraft = "old stored")
+        invalidated.invalidate()
+        val invalidatedUuid = packetDao.insertQueuedAndClearMatchingDraft(queuedPacket(9003), contactKey, invalidated)
+        assertEquals("old stored", packetDao.getDraft(contactKey), "an invalidated token clears nothing")
+        assertNotNull(packetDao.getPacketByPersistedId(myNodeNum, invalidatedUuid))
     }
 
     @Test

@@ -46,14 +46,21 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.meshtastic.core.model.DataPacket
 import org.meshtastic.core.model.DatabaseSource
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.repository.ActiveConversationTracker
 import org.meshtastic.core.repository.PersistedPacketId
 import org.meshtastic.core.repository.TransparentModeController
@@ -85,6 +92,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -123,8 +131,8 @@ class MessageDraftHandoffUiTest {
         val gate = CompletableDeferred<Unit>()
         packetRepository.holdDraftReads = gate
         val sourceB = DatabaseSource()
-        packetRepository.publishMessageSource(sourceB)
         packetRepository.seedDraft(CONTACT_KEY, REPLACEMENT_DRAFT, sourceB)
+        packetRepository.publishMessageSource(sourceB)
 
         // Ownership resets immediately on the publication, before the replacement draft read completes.
         waitUntil {
@@ -170,9 +178,8 @@ class MessageDraftHandoffUiTest {
         val gate = CompletableDeferred<Unit>()
         packetRepository.holdDraftReads = gate
         val sourceB = DatabaseSource()
-        packetRepository.publishMessageSource(sourceB)
         packetRepository.seedDraft(CONTACT_KEY, REPLACEMENT_DRAFT, sourceB)
-
+        packetRepository.publishMessageSource(sourceB)
         waitUntil {
             fieldText().isEmpty() && viewModel.messageSource.value == sourceB && packetRepository.startedDraftReads >= 2
         }
@@ -211,8 +218,8 @@ class MessageDraftHandoffUiTest {
         val handoffGate = CompletableDeferred<Unit>()
         packetRepository.holdDraftReads = handoffGate
         val sourceB = DatabaseSource()
-        packetRepository.publishMessageSource(sourceB)
         packetRepository.seedDraft(CONTACT_KEY, REPLACEMENT_DRAFT, sourceB)
+        packetRepository.publishMessageSource(sourceB)
 
         waitUntil {
             fieldText().isEmpty() && viewModel.messageSource.value == sourceB && packetRepository.startedDraftReads >= 2
@@ -431,6 +438,8 @@ class MessageDraftHandoffUiTest {
         waitUntil { fieldText() == PREFILL }
         waitUntil { packetRepository.startedDraftReads >= 1 }
         val sourceA = assertNotNull(viewModel.currentDraftOwner()).source
+        // The held read stays held; only later reads — including the send's own prior-resolution read — proceed.
+        packetRepository.holdDraftReads = null
 
         clickSendButton()
         waitUntil { scripted.sent.size == 1 }
@@ -447,7 +456,69 @@ class MessageDraftHandoffUiTest {
         waitUntil { fieldText().isEmpty() }
         waitUntil { viewModel.draftMessage.value == "" }
         waitUntil { packetRepository.draftWrites.any { it.source == sourceA && it.draft.isEmpty() && it.applied } }
+        assertTrue(
+            packetRepository.draftWrites.none { it.draft == PREFILL && it.applied },
+            "restore-first acceptance must not save the consumed prefill back as a draft",
+        )
         assertEquals(listOf(ScriptedSendMessageUseCase.Sent(PREFILL, CONTACT_KEY, null, sourceA)), scripted.sent)
+    }
+
+    @Test
+    fun acceptedPrefillDoesNotReturnWhenTheStoredDraftPublishesBeforeAcceptance() = runComposeUiTest {
+        seedConversation()
+        packetRepository.seedDraft(CONTACT_KEY, REPLACEMENT_DRAFT)
+        val initialGate = CompletableDeferred<Unit>()
+        packetRepository.holdDraftReads = initialGate
+        val scripted = ScriptedSendMessageUseCase()
+        val sendGate = CompletableDeferred<Unit>()
+        scripted.gates += sendGate
+        val viewModel = buildViewModel(scripted)
+        show(viewModel, initialText = PREFILL)
+        waitUntil { fieldText() == PREFILL }
+        waitUntil { packetRepository.startedDraftReads >= 1 }
+        // The held read stays held; only later reads — including the send's own prior-resolution read — proceed.
+        packetRepository.holdDraftReads = null
+
+        clickSendButton()
+        waitUntil { scripted.sent.size == 1 }
+
+        val publication = CompletableDeferred<Unit>()
+        val observer =
+            CoroutineScope(Dispatchers.Default).launch {
+                viewModel.draftRestore
+                    .filter { it?.contactKey == CONTACT_KEY && it?.prefill == PREFILL && it?.text == REPLACEMENT_DRAFT }
+                    .first()
+                publication.complete(Unit)
+            }
+        try {
+            // Publish the stored-draft restore first; its UI effect has not run until the test pumps frames.
+            runOnUiThread { initialGate.complete(Unit) }
+            runBlocking { withTimeout(5_000L) { publication.await() } }
+            assertEquals(REPLACEMENT_DRAFT, viewModel.draftMessage.value)
+            assertEquals(PREFILL, viewModel.draftRestore.value?.prefill)
+
+            // Accept the send before any composition applies that restore.
+            runOnUiThread { sendGate.complete(Unit) }
+            waitUntil { scripted.finished.size == 1 }
+            waitUntil { fieldText().isEmpty() && viewModel.draftMessage.value == "" }
+            waitForIdle()
+
+            assertEquals(
+                "",
+                fieldText(),
+                "the accepted prefill must not reappear from the pending stored-draft restore",
+            )
+            assertEquals("", viewModel.draftMessage.value, "the view model draft must end empty")
+            assertNull(viewModel.draftRestore.value?.prefill, "the consumed prefill must stay consumed")
+            assertTrue(
+                packetRepository.draftWrites.none { it.draft == PREFILL && it.applied },
+                "the consumed prefill must not be saved as the draft",
+            )
+        } finally {
+            initialGate.complete(Unit)
+            sendGate.complete(Unit)
+            observer.cancel()
+        }
     }
 
     @Test
@@ -463,6 +534,8 @@ class MessageDraftHandoffUiTest {
         show(viewModel, initialText = PREFILL)
         waitUntil { fieldText() == PREFILL }
         waitUntil { packetRepository.startedDraftReads >= 1 }
+        // The held read stays held; only later reads — including the send's own prior-resolution read — proceed.
+        packetRepository.holdDraftReads = null
 
         clickSendButton()
         waitUntil { scripted.sent.size == 1 }
@@ -487,6 +560,83 @@ class MessageDraftHandoffUiTest {
     }
 
     @Test
+    fun whitespaceEditTypedBeforeTheLatePrefillRestoreSurvivesTheAcceptedSend() = runComposeUiTest {
+        assertWhitespaceEditAfterSubmitSurvives(editBeforeRestore = true)
+    }
+
+    @Test
+    fun whitespaceEditTypedBeforeTheSendAcceptanceSurvivesTheAcceptedSend() = runComposeUiTest {
+        assertWhitespaceEditAfterSubmitSurvives(editBeforeRestore = false)
+    }
+
+    /**
+     * Submits the prefill, then appends whitespace in one UI task before the snapshot collector can drain it. The edit
+     * races either the late stored-draft restore ([editBeforeRestore]) or the send's acceptance; in both orderings the
+     * restored field and the view model's draft must still agree on the edited text.
+     */
+    private fun ComposeUiTest.assertWhitespaceEditAfterSubmitSurvives(editBeforeRestore: Boolean) {
+        seedConversation()
+        packetRepository.seedDraft(CONTACT_KEY, REPLACEMENT_DRAFT)
+        val initialGate = CompletableDeferred<Unit>()
+        packetRepository.holdDraftReads = initialGate
+        val scripted = ScriptedSendMessageUseCase()
+        val sendGate = CompletableDeferred<Unit>()
+        scripted.gates += sendGate
+        val viewModel = buildViewModel(scripted)
+        show(viewModel, initialText = PREFILL)
+        waitUntil { fieldText() == PREFILL }
+        waitUntil { packetRepository.startedDraftReads >= 1 }
+        // The held read stays held; only later reads — including the send's own prior-resolution read — proceed.
+        packetRepository.holdDraftReads = null
+
+        clickSendButton()
+        waitUntil { scripted.sent.size == 1 }
+
+        val setFieldText =
+            assertNotNull(
+                onNode(hasSetTextAction()).fetchSemanticsNode().config[SemanticsActions.SetText].action,
+            )
+        runOnUiThread {
+            setFieldText(AnnotatedString("$PREFILL "))
+            if (editBeforeRestore) {
+                initialGate.complete(Unit)
+            } else {
+                sendGate.complete(Unit)
+            }
+        }
+        if (editBeforeRestore) {
+            waitUntil { viewModel.draftMessage.value == "$PREFILL " }
+            waitForIdle()
+        } else {
+            waitUntil { scripted.finished.size == 1 }
+            waitForIdle()
+            assertEquals(
+                "$PREFILL ",
+                fieldText(),
+                "acceptance before the restore or collector drains must not clear the pending whitespace edit",
+            )
+            initialGate.complete(Unit)
+            waitUntil { viewModel.draftMessage.value == "$PREFILL " }
+            waitForIdle()
+        }
+        assertEquals("$PREFILL ", fieldText(), "the restored field must keep the edited text")
+        assertEquals("$PREFILL ", viewModel.draftMessage.value, "the restored field and draft must agree")
+
+        sendGate.complete(Unit)
+        waitUntil { scripted.finished.size == 1 }
+        waitForIdle()
+        assertEquals(
+            "$PREFILL ",
+            fieldText(),
+            "a whitespace edit typed after submission must survive the accepted send",
+        )
+        assertEquals("$PREFILL ", viewModel.draftMessage.value)
+        if (editBeforeRestore) {
+            assertTrue(packetRepository.draftWrites.none { it.draft.isEmpty() && it.applied })
+        }
+    }
+
+    @Test
     fun sourceHandoffDuringAnInitialPrefillSendPreservesTheReplacementComposer() = runComposeUiTest {
         seedConversation()
         packetRepository.seedDraft(CONTACT_KEY, OLD_DRAFT)
@@ -499,6 +649,8 @@ class MessageDraftHandoffUiTest {
         show(viewModel, initialText = PREFILL)
         waitUntil { fieldText() == PREFILL }
         waitUntil { packetRepository.startedDraftReads >= 1 }
+        // The held read stays held; only later reads — including the send's own prior-resolution read — proceed.
+        packetRepository.holdDraftReads = null
 
         clickSendButton()
         waitUntil { scripted.sent.size == 1 }
@@ -1087,6 +1239,7 @@ class MessageDraftHandoffUiTest {
             contactKey: String,
             replyId: Int?,
             expectedSource: DatabaseSource?,
+            clearDraftMatching: DraftClear?,
         ): SendMessageOutcome {
             val entry = Sent(text, contactKey, replyId, expectedSource)
             sent += entry

@@ -60,6 +60,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.meshtastic.core.model.DataPacket
 import org.meshtastic.core.model.DatabaseSource
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.model.QuickChatAction
 import org.meshtastic.core.repository.ActiveConversationTracker
 import org.meshtastic.core.repository.PersistedPacketId
@@ -643,6 +644,7 @@ class MessageReplySendRouteTest {
             contactKey: String,
             replyId: Int?,
             expectedSource: DatabaseSource?,
+            clearDraftMatching: DraftClear?,
         ): SendMessageOutcome {
             val entry = Sent(text, contactKey, replyId, expectedSource)
             sent += entry

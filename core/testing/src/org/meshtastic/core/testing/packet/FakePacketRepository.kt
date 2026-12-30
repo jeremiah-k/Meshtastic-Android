@@ -18,6 +18,7 @@ package org.meshtastic.core.testing.packet
 
 import androidx.paging.PagingData
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -36,6 +37,7 @@ import org.meshtastic.core.model.ContactKey
 import org.meshtastic.core.model.ContactSettings
 import org.meshtastic.core.model.DataPacket
 import org.meshtastic.core.model.DatabaseSource
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.model.Message
 import org.meshtastic.core.model.MessageStatus
 import org.meshtastic.core.model.Node
@@ -150,15 +152,41 @@ class FakePacketRepository :
     /** One recorded [PacketRepository.setDraft] call, with the source it carried and whether it was admitted. */
     data class DraftWrite(val contactKey: String, val draft: String, val source: DatabaseSource?, val applied: Boolean)
 
-    /**
-     * The stored drafts of each database generation this fake admitted, keyed first by the generation token the write
-     * was admitted under, so tests can hold two databases' drafts for the same contact key at once.
-     */
-    private val draftsBySource = mutableMapOf<DatabaseSource, MutableMap<String, String>>()
+    /** Every [saveQueuedPacketAdmitted] call as the contact, captured source and draft-clear text, in order. */
+    val admittedSaves: List<AdmittedSave>
+        get() = admittedSaveLog.value
+
+    private val admittedSaveLog = mutableStateFlow(emptyList<AdmittedSave>())
+
+    /** One recorded [PacketRepository.saveQueuedPacketAdmitted] call, including a null (absent) draft clear. */
+    data class AdmittedSave(
+        val contactKey: String,
+        val source: DatabaseSource,
+        val clearDraftMatching: String?,
+        val priorStoredDraft: String? = null,
+    )
+
+    /** Every [getDraft] request as the contact key and captured source token, in call order. */
+    val draftReadRequests: List<DraftReadRequest>
+        get() = draftReadRequestLog.value
+
+    private val draftReadRequestLog = mutableStateFlow(emptyList<DraftReadRequest>())
+
+    /** One recorded [PacketRepository.getDraft] request, before any scripted hold. */
+    data class DraftReadRequest(val contactKey: String, val source: DatabaseSource?)
 
     /**
-     * When set, every [getDraft] suspends on it before reading: a scripted window in which a test can move the active
-     * database under a load that is still in flight.
+     * The stored drafts this fake admitted, keyed first by the opaque same-storage key of the source the write was
+     * admitted under, so tests can hold two databases' drafts for the same contact key at once while a reopened pool
+     * over the same storage sees the draft of its predecessor.
+     */
+    private val draftsByStorage = mutableMapOf<String, MutableMap<String, String>>()
+
+    /**
+     * When set, every [getDraft] captures its result and then suspends on it: a scripted window in which a test can
+     * move the active database or write newer text under a load that is still in flight, while the released read still
+     * returns the value captured before the hold. The held read records its captured value and publishing coroutine in
+     * [heldDraftRead] before [startedDraftReads] advances.
      */
     var holdDraftReads: CompletableDeferred<Unit>? = null
 
@@ -173,6 +201,22 @@ class FakePacketRepository :
     /** Number of [getDraft] reads that passed the scripted hold, so a test can await a held read's completion. */
     val completedDraftReads: Int
         get() = draftReadCount.value
+
+    /**
+     * The value captured by the most recent scripted held [getDraft] and the coroutine that resumes after the read to
+     * publish its result: the parent of the `withContext` IO child that runs [getDraft] itself.
+     */
+    data class HeldDraftRead(val value: String?, val job: Job?)
+
+    private val heldDraftReadState = mutableStateFlow<HeldDraftRead?>(null)
+
+    /**
+     * The captured value and publishing coroutine of the scripted held read, recorded before [startedDraftReads]
+     * advances so observing the start gate implies both are current. Null until a read enters an uncompleted
+     * [holdDraftReads].
+     */
+    val heldDraftRead: HeldDraftRead?
+        get() = heldDraftReadState.value
 
     /**
      * When set, every [setDraft] suspends on it before writing: a scripted window in which a test can hold an outgoing
@@ -232,8 +276,10 @@ class FakePacketRepository :
             holdDraftReads = null
             draftReadStartCount.value = 0
             draftReadCount.value = 0
+            heldDraftReadState.value = null
             holdDraftWrites = null
             draftWriteStartCount.value = 0
+            onDraftWriteAdmitted = null
             onReadAcknowledgmentAdmitted = null
             claimQueuedPacketCalls.clear()
             rollbackEnroutePacketCalls.clear()
@@ -244,7 +290,9 @@ class FakePacketRepository :
             clearedUnreadContacts.clear()
             translationWrites.clear()
             draftWriteLog.value = emptyList()
-            draftsBySource.clear()
+            admittedSaveLog.value = emptyList()
+            draftReadRequestLog.value = emptyList()
+            draftsByStorage.clear()
             lastReadLog.value = emptyList()
             pagedRequestLog.value = emptyList()
             showTranslatedWrites.clear()
@@ -261,7 +309,7 @@ class FakePacketRepository :
             updatedReactions.clear()
             waypointsOverride = null
             settings.value = emptyMap()
-            sourceOwners.clear()
+            storageOwners.clear()
             nextOwner = 1
             queuedSendOwners.value = emptyMap()
             queuedSendMeshOwners.value = emptyMap()
@@ -279,7 +327,7 @@ class FakePacketRepository :
 
     /** Seeds the stored draft for [contactKey] under [source] without recording a [setDraft] call. */
     fun seedDraft(contactKey: String, draft: String, source: DatabaseSource = messageSourceState.value) {
-        draftsBySource.getOrPut(source) { mutableMapOf() }[contactKey] = draft
+        draftsByStorage.getOrPut(source.sameStorageKey) { mutableMapOf() }[contactKey] = draft
         if (source == messageSourceState.value) updateSettings(contactKey) { it.copy(draft = draft) }
     }
 
@@ -316,8 +364,8 @@ class FakePacketRepository :
     /** Seeds the settings row for a conversation, including its draft under the active source. */
     fun seedContactSettings(contactSettings: ContactSettings) {
         settings.update { it + (contactSettings.contactKey to contactSettings) }
-        draftsBySource.getOrPut(messageSourceState.value) { mutableMapOf() }[contactSettings.contactKey] =
-            contactSettings.draft
+        val storageKey = messageSourceState.value.sameStorageKey
+        draftsByStorage.getOrPut(storageKey) { mutableMapOf() }[contactSettings.contactKey] = contactSettings.draft
     }
 
     private fun textRows() = rows.value.filter { it.packet.dataType == TEXT_PORT }
@@ -495,7 +543,7 @@ class FakePacketRepository :
         Settled,
     }
 
-    private val sourceOwners = mutableMapOf<DatabaseSource, DatabaseOwner>()
+    private val storageOwners = mutableMapOf<String, DatabaseOwner>()
     private var nextOwner = 1
     private val queuedSendOwners = mutableStateFlow(emptyMap<PersistedPacketId, FakeRowOwner>())
     private val queuedSendMeshOwners = mutableStateFlow(emptyMap<Int, FakeMeshOwner>())
@@ -505,7 +553,7 @@ class FakePacketRepository :
     private var nextAttemptToken = 1L
 
     private fun currentQueuedOwner(): DatabaseOwner =
-        sourceOwners.getOrPut(messageSourceState.value) { DatabaseOwner("fake-${nextOwner++}") }
+        storageOwners.getOrPut(messageSourceState.value.sameStorageKey) { DatabaseOwner("fake-${nextOwner++}") }
 
     private fun activeMatches(key: FakeQueuedRecoveryKey): Boolean {
         val active = activeClaims[FakeActiveClaimKey(key.id, key.owner)] ?: return false
@@ -752,7 +800,7 @@ class FakePacketRepository :
                     }
                 when {
                     !pending -> FakeRecoveryWait.Settled
-                    sourceOwners[source]?.opaqueToken() == ownerToken -> FakeRecoveryWait.Ready
+                    storageOwners[source.sameStorageKey]?.opaqueToken() == ownerToken -> FakeRecoveryWait.Ready
                     else -> FakeRecoveryWait.Waiting
                 }
             }
@@ -884,10 +932,32 @@ class FakePacketRepository :
         read: Boolean,
         filtered: Boolean,
         source: DatabaseSource,
+        clearDraftMatching: DraftClear?,
     ): PersistedQueuedPacket? {
+        admittedSaveLog.update {
+            it +
+                AdmittedSave(
+                    contactKey,
+                    source,
+                    clearDraftMatching?.text,
+                    clearDraftMatching?.priorStoredDraft,
+                )
+        }
         if (source != messageSourceState.value) return null
         val owner = currentQueuedOwner()
         val id = savePacket(myNodeNum, contactKey, packet, receivedTime, read, filtered)
+        // Mirrors the real admitted save's bound draft clear: the stored draft is read and retired only when the token
+        // is still live and its text matches the stored draft modulo surrounding whitespace, clearing the exact stored
+        // bytes in the same write that accepted the row.
+        clearDraftMatching?.let { clear ->
+            val storedDrafts = draftsByStorage[source.sameStorageKey]
+            val storedDraft = storedDrafts?.get(contactKey)
+            if (storedDrafts != null && storedDraft != null && clear.matchesStoredDraft(storedDraft)) {
+                storedDrafts[contactKey] = ""
+                updateSettings(contactKey) { it.copy(draft = "") }
+                draftWriteLog.update { it + DraftWrite(contactKey, "", source, applied = true) }
+            }
+        }
         return PersistedQueuedPacket(id, owner.opaqueToken())
     }
 
@@ -1287,6 +1357,10 @@ class FakePacketRepository :
         messageSourceState.value = source
     }
 
+    /** Simulates a pool reopen over the same backing storage, publishing a fresh token over that storage. */
+    fun publishReopenedMessageSource(): DatabaseSource =
+        DatabaseSource(messageSourceState.value.sameStorageKey).also { messageSourceState.value = it }
+
     /**
      * The token the unread anchor is tagged with. Defaults to null, so the anchor follows the published source like the
      * real repository's re-resolved flow; a test pins it to hold an anchor that still carries a superseded database's
@@ -1375,28 +1449,49 @@ class FakePacketRepository :
         updateSettings(contactKey) { it.copy(filteringDisabled = disabled) }
     }
 
-    override suspend fun setDraft(contactKey: String, draft: String, source: DatabaseSource?) {
+    /**
+     * A scripted barrier that runs inside an admitted draft write after its storage mutation commits and before the
+     * call returns, so a test can publish a database into the window between the write's admission and the caller's
+     * observation of it — deterministically, with no timing.
+     */
+    var onDraftWriteAdmitted: (suspend () -> Unit)? = null
+
+    override suspend fun setDraft(contactKey: String, draft: String, source: DatabaseSource?): Boolean {
         draftWriteStartCount.update { it + 1 }
         holdDraftWrites?.await()
         val admitted = source == messageSourceState.value
         if (!admitted) {
             draftWriteLog.update { it + DraftWrite(contactKey, draft, source, admitted) }
-            return
+            return false
         }
-        draftsBySource.getOrPut(source!!) { mutableMapOf() }[contactKey] = draft
+        draftsByStorage.getOrPut(source!!.sameStorageKey) { mutableMapOf() }[contactKey] = draft
         updateSettings(contactKey) { it.copy(draft = draft) }
+        onDraftWriteAdmitted?.invoke()
         // The record is a completion signal, not an entry signal: it lands only after the settings mutation
         // committed, so a wait on draftWrites implies the pager's settings flow carries the new draft and
         // pager-stability assertions cannot run against a stale snapshot.
         draftWriteLog.update { it + DraftWrite(contactKey, draft, source, admitted) }
+        return true
     }
 
     override suspend fun getDraft(contactKey: String, source: DatabaseSource?): String? {
+        draftReadRequestLog.update { it + DraftReadRequest(contactKey, source) }
+        val captured =
+            if (source != null && source == messageSourceState.value) {
+                draftsByStorage[source.sameStorageKey]?.get(contactKey).orEmpty()
+            } else {
+                null
+            }
+        val hold = holdDraftReads
+        if (hold != null && !hold.isCompleted) {
+            val readJob = currentCoroutineContext()[Job]
+            // The IO read runs in a withContext child; its parent resumes to publish the guarded result.
+            heldDraftReadState.value = HeldDraftRead(captured, readJob?.parent)
+        }
         draftReadStartCount.update { it + 1 }
-        holdDraftReads?.await()
+        hold?.await()
         draftReadCount.update { it + 1 }
-        if (source != messageSourceState.value) return null
-        return draftsBySource[source]?.get(contactKey).orEmpty()
+        return captured
     }
 
     override suspend fun setPinned(contactKeys: List<String>, pinned: Boolean) {
@@ -1417,7 +1512,7 @@ class FakePacketRepository :
         rows.value = emptyList()
         reactions.value = emptyList()
         settings.value = emptyMap()
-        draftsBySource.remove(messageSourceState.value)
+        draftsByStorage.remove(messageSourceState.value.sameStorageKey)
     }
 
     /** Every [updateFilteredBySender] call as the sender and flag, in call order. */

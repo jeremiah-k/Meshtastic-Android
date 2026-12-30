@@ -30,6 +30,7 @@ import dev.zacsweers.metro.AssistedInject
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metrox.viewmodel.ViewModelAssistedFactory
 import dev.zacsweers.metrox.viewmodel.ViewModelAssistedFactoryKey
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -57,6 +58,7 @@ import org.meshtastic.core.common.util.currentLocaleCode
 import org.meshtastic.core.common.util.ioDispatcher
 import org.meshtastic.core.model.ContactSettings
 import org.meshtastic.core.model.DatabaseSource
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.model.Message
 import org.meshtastic.core.model.Node
 import org.meshtastic.core.model.NodeAddress
@@ -206,35 +208,62 @@ class MessageViewModel(
     private var pendingNavPrefill: PendingNavPrefill? = null
 
     /**
-     * Unsaved composer text per database token and conversation, held only in memory. Entries belong to the exact
-     * source object that accepted the edit, so switching to another database never reads them, returning to the same
-     * source restores them, and a source-less SavedState entry can never resurrect across a swap. The two most recent
-     * sources are retained; an older source's pending entries are dropped to keep retention bounded.
+     * Unsaved composer text per backing storage incarnation and conversation, held only in memory. Entries are keyed by
+     * the source's opaque same-storage key, so a fresh pool reopened over the same live storage carries pending edits
+     * while another database, a restored or recreated storage, or a standalone source never reads them; returning to
+     * the same source restores them, and a source-less SavedState entry can never resurrect across a swap. The two most
+     * recent storage keys are retained; an older key's pending entries are dropped to keep retention bounded.
      */
-    private val pendingDraftOverlays = mutableMapOf<DatabaseSource, MutableMap<String, String>>()
-    private val pendingOverlaySourceOrder = mutableListOf<DatabaseSource>()
+    private val pendingDraftOverlays = mutableMapOf<String, MutableMap<String, String>>()
+    private val pendingOverlaySourceOrder = mutableListOf<String>()
 
     /**
-     * Per-source, per-contact revision of user draft edits. Initial ownership adoption and source handoffs do not
+     * Per-storage, per-contact revision of user draft edits. Initial ownership adoption and source handoffs do not
      * advance it; user edits and clears do, so an accepted send settles only the exact draft it reserved and leaves a
-     * newer edit — including an edit back to the same text — untouched.
+     * newer edit — including an edit back to the same text — untouched. A pool reopen over the same storage shares the
+     * key and therefore the revision; an overlay eviction keeps a key's revisions while a send for that storage is
+     * still pending, so the reserved identity stays resolvable across an A→B→C→A round trip;
+     * [dropRetainedDraftRevisions] releases them once nothing pending needs them.
      */
-    private val pendingDraftRevisions = mutableMapOf<DatabaseSource, MutableMap<String, Long>>()
+    private val pendingDraftRevisions = mutableMapOf<String, MutableMap<String, Long>>()
     private var nextDraftRevision = 0L
 
     /**
-     * Stable logical identity of one composer draft: the database source, conversation and user-edit revision. It is
-     * independent of the screen's ownership generation and field revision, so it survives screen recreation and a
-     * same-source database round trip while every newer edit advances the revision.
+     * The latest stored draft positively observed for a backing storage incarnation and conversation: either read back
+     * from its database or admitted by this view model's own persist/clear write. A monotonic sequence paired with each
+     * observation keeps a stale load read from overwriting knowledge of a newer persisted value. Keyed by the source's
+     * opaque same-storage key so the knowledge survives a same-storage pool reopen, and dropped with the corresponding
+     * pending overlay when that storage is evicted.
      */
-    private data class DraftIdentity(val source: DatabaseSource, val contactKey: String, val revision: Long)
+    private data class StoredDraftObservation(val text: String, val revision: Long, val sequence: Long)
+
+    private val storedDraftObservations = mutableMapOf<String, MutableMap<String, StoredDraftObservation>>()
+    private var nextStoredDraftSequence = 0L
 
     /**
-     * Composer send reservations currently in flight by logical draft identity. Distinct identities send concurrently;
-     * a repeated action for an identity already in this map is rejected until its own reservation releases.
+     * The stored draft an adoption replaced while its revision stayed current: [adoptDraftMessage] changes the composer
+     * text without advancing the revision, so the observation alone cannot name the replaced value. Consumed by the
+     * next send's prior resolution, dropped when the revision advances (the older-revision observation rule takes over)
+     * and evicted with the storage's overlays.
      */
-    private val pendingSendReservations = mutableMapOf<DraftIdentity, Long>()
-    private var nextPendingSendId = 0L
+    private val adoptedDraftPriors = mutableMapOf<String, MutableMap<String, String>>()
+
+    /**
+     * Stable logical identity of one composer draft: the storage incarnation, conversation and user-edit revision. It
+     * is independent of the per-handle source token, screen ownership generation and field revision, so it survives
+     * screen recreation, a same-storage pool reopen and a same-storage database round trip while every newer edit
+     * advances the revision.
+     */
+    private data class DraftIdentity(val storageKey: String, val contactKey: String, val revision: Long)
+
+    /**
+     * Composer send reservations currently in flight by logical draft identity, holding the captured draft clear that
+     * retires the submitted stored draft. Distinct identities send concurrently; a repeated action for an identity
+     * already in this map is rejected until its own reservation releases. A newer user edit or clear invalidates the
+     * clear before advancing the revision, so an earlier delayed admission cannot delete a draft the user changed away
+     * and back even when its text matches.
+     */
+    private val pendingSendReservations = mutableMapOf<DraftIdentity, DraftClear>()
 
     /**
      * Reads the stored draft for [contactKey] once per conversation and database generation. A load that already ran
@@ -268,6 +297,16 @@ class MessageViewModel(
     private fun navPrefillFor(source: DatabaseSource, contactKey: String): String? =
         pendingNavPrefill?.takeIf { it.source == source && it.contactKey == contactKey }?.text
 
+    /**
+     * Whether [text] is still the unconsumed navigation prefill owned by [source] for [contactKey]. The composer reads
+     * this at apply time so an accepted prefill send that consumed the intent cannot be reinstalled by a publication
+     * that still carries its earlier copy.
+     */
+    internal fun isPendingNavPrefill(source: DatabaseSource, contactKey: String, text: String): Boolean {
+        val pending = pendingNavPrefill ?: return false
+        return pending.source == source && pending.contactKey == contactKey && pending.text.trim() == text.trim()
+    }
+
     /** The composer ownership currently installed, or null before any conversation has been loaded. */
     fun currentDraftOwner(): DraftOwner? {
         val contactKey = draftContactKey
@@ -279,11 +318,16 @@ class MessageViewModel(
     private fun ownerAdmitted(owner: DraftOwner?, current: DraftOwner): Boolean =
         if (owner == null) current.generation == 0L else owner == current
 
-    private fun draftRevisionFor(source: DatabaseSource, contactKey: String): Long =
-        pendingDraftRevisions[source]?.get(contactKey) ?: 0L
+    private fun draftRevisionFor(storageKey: String, contactKey: String): Long =
+        pendingDraftRevisions[storageKey]?.get(contactKey) ?: 0L
 
-    private fun advanceDraftRevision(source: DatabaseSource, contactKey: String) {
-        pendingDraftRevisions.getOrPut(source) { mutableMapOf() }[contactKey] = ++nextDraftRevision
+    private fun advanceDraftRevision(storageKey: String, contactKey: String) {
+        // Retire the in-flight submission's stored-draft clear for this conversation before the revision moves, so a
+        // delayed admission can no longer clear a draft the user has since edited away from, even back to this text.
+        val previous = draftRevisionFor(storageKey, contactKey)
+        pendingSendReservations[DraftIdentity(storageKey, contactKey, previous)]?.invalidate()
+        adoptedDraftPriors[storageKey]?.remove(contactKey)
+        pendingDraftRevisions.getOrPut(storageKey) { mutableMapOf() }[contactKey] = ++nextDraftRevision
     }
 
     private fun pendingSendIdentity(
@@ -296,8 +340,65 @@ class MessageViewModel(
             expectedOwner?.takeIf {
                 it.contactKey == contactKey && (replyId == null || replySource == it.source)
             } ?: return null
-        val identity = DraftIdentity(owner.source, contactKey, draftRevisionFor(owner.source, contactKey))
+        val storageKey = owner.source.sameStorageKey
+        val identity = DraftIdentity(storageKey, contactKey, draftRevisionFor(storageKey, contactKey))
         return identity.takeUnless { it in pendingSendReservations }
+    }
+
+    /** Whether the exact current draft of [contactKey] under [storageKey] has a submission already in flight. */
+    private fun hasPendingSend(storageKey: String, contactKey: String): Boolean {
+        val revision = draftRevisionFor(storageKey, contactKey)
+        return DraftIdentity(storageKey, contactKey, revision) in pendingSendReservations
+    }
+
+    private fun storedDraftSequence(storageKey: String, contactKey: String): Long =
+        storedDraftObservations[storageKey]?.get(contactKey)?.sequence ?: 0L
+
+    /**
+     * The stored draft this composer edited past for the current revision: an adoption's replaced value, or an
+     * observation recorded under an older revision of this conversation's draft. A value observed under the current
+     * revision is the draft the user may still be sending, so a mismatching submission cannot use it to erase that
+     * newer draft — only an adoption, the one same-revision composer text change, names what it replaced.
+     */
+    private fun priorStoredDraft(storageKey: String, contactKey: String): String? {
+        val adopted = adoptedDraftPriors[storageKey]?.get(contactKey)
+        val observed =
+            storedDraftObservations[storageKey]
+                ?.get(contactKey)
+                ?.takeIf { it.revision < draftRevisionFor(storageKey, contactKey) }
+                ?.text
+        return adopted ?: observed
+    }
+
+    private fun recordStoredDraft(storageKey: String, contactKey: String, text: String, revision: Long) {
+        storedDraftObservations.getOrPut(storageKey) { mutableMapOf() }[contactKey] =
+            StoredDraftObservation(text, revision, ++nextStoredDraftSequence)
+    }
+
+    private fun recordStoredDraftIfUnchanged(
+        storageKey: String,
+        contactKey: String,
+        observedSequence: Long,
+        text: String,
+        revision: Long,
+    ) {
+        if (storedDraftSequence(storageKey, contactKey) == observedSequence) {
+            recordStoredDraft(storageKey, contactKey, text, revision)
+        }
+    }
+
+    /**
+     * Runs one draft write against [source] and records a write the repository admitted as this storage's stored-draft
+     * observation. The record lands on the view-model dispatcher under [NonCancellable]: a source publication queued
+     * while the write was in flight must neither discard the record of a value the write already committed nor move it
+     * off the main-thread state.
+     */
+    private suspend fun writeDraftIfAdmitted(contactKey: String, text: String, source: DatabaseSource, revision: Long) {
+        withContext(NonCancellable) {
+            if (withContext(ioDispatcher) { packetRepository.setDraft(contactKey, text, source) }) {
+                recordStoredDraft(source.sameStorageKey, contactKey, text, revision)
+            }
+        }
     }
 
     /**
@@ -314,7 +415,7 @@ class MessageViewModel(
 
         if (!sourceChanged && previousContact != null && previousSource != null && previousContact != contactKey) {
             if (pendingDraftPersistence?.isActive == true) {
-                pendingDraftOverlays[previousSource]?.get(previousContact)?.let { pendingText ->
+                pendingDraftOverlays[previousSource.sameStorageKey]?.get(previousContact)?.let { pendingText ->
                     persistDetachedDraft(previousContact, pendingText, previousSource)
                 }
             }
@@ -340,17 +441,25 @@ class MessageViewModel(
                 DraftRestore(contactKey, source, text = "", generation = draftGeneration, reset = true)
         }
 
+        val storageKey = source.sameStorageKey
+        val loadRevision = draftRevisionFor(storageKey, contactKey)
         safeLaunch(tag = "loadDraft") {
-            val pendingOverlay = pendingDraftOverlays[source]?.get(contactKey)
+            val pendingOverlay = pendingDraftOverlays[storageKey]?.get(contactKey)
             if (pendingOverlay == null) {
                 // A source-less SavedState entry from another view model/process/source is never authoritative.
                 savedStateHandle.remove<String>(draftKey(contactKey))
             }
+            val observedSequence = if (pendingOverlay == null) storedDraftSequence(storageKey, contactKey) else null
             val loaded =
                 pendingOverlay
                     ?: withContext(ioDispatcher) { packetRepository.getDraft(contactKey, source) }
                     // A null read names a load that lost its database mid-flight: nothing may publish for it.
                     ?: return@safeLaunch
+            if (pendingOverlay == null && observedSequence != null) {
+                // A read that returned before a newer confirmed write still names the stored draft this storage held;
+                // a stale read completing after that write must not overwrite the newer observation.
+                recordStoredDraftIfUnchanged(storageKey, contactKey, observedSequence, loaded, loadRevision)
+            }
             // A newer edit, clear, handoff, or load invalidates this completion; only the load that still owns the
             // field may publish, or one conversation's unsent text surfaces in another.
             if (draftEditEpoch == loadEpoch && draftContactKey == contactKey && draftSource == source) {
@@ -364,9 +473,14 @@ class MessageViewModel(
                         prefill = navPrefillFor(source, contactKey),
                     )
                 if (pendingOverlay != null) {
-                    recordPendingOverlay(source, contactKey, loaded)
+                    recordPendingOverlay(storageKey, contactKey, loaded)
                     writeSavedOverlay(contactKey, loaded)
-                    schedulePersistDraft(contactKey, loaded, source, loadEpoch)
+                    // A draft with an in-flight submission may already have been retired by its admitted save: wait
+                    // for that submission to settle (acceptance clears it, refusal re-arms the flush) instead of
+                    // re-persisting the old text onto the reopened pool. Newer edits advance the revision and persist.
+                    if (!hasPendingSend(storageKey, contactKey)) {
+                        schedulePersistDraft(contactKey, loaded, source, loadEpoch)
+                    }
                 }
             }
         }
@@ -380,27 +494,52 @@ class MessageViewModel(
             .forEach { key -> savedStateHandle.remove<String>(key) }
     }
 
-    private fun recordPendingOverlay(source: DatabaseSource, contactKey: String, text: String) {
-        pendingDraftOverlays.getOrPut(source) { mutableMapOf() }[contactKey] = text
-        pendingOverlaySourceOrder.remove(source)
-        pendingOverlaySourceOrder.add(source)
+    private fun recordPendingOverlay(storageKey: String, contactKey: String, text: String) {
+        pendingDraftOverlays.getOrPut(storageKey) { mutableMapOf() }[contactKey] = text
+        pendingOverlaySourceOrder.remove(storageKey)
+        pendingOverlaySourceOrder.add(storageKey)
         while (pendingOverlaySourceOrder.size > PENDING_DRAFT_SOURCE_LIMIT) {
             val evicted = pendingOverlaySourceOrder.removeAt(0)
             pendingDraftOverlays.remove(evicted)
-            pendingDraftRevisions.remove(evicted)
+            storedDraftObservations.remove(evicted)
+            adoptedDraftPriors.remove(evicted)
+            // An in-flight send reserved its identity under this storage's revision: dropping the revisions would
+            // unresolve that identity, so a return to the storage could send the same draft again while the first
+            // send is pending and its late acceptance could no longer match. The eviction keeps only the revisions;
+            // the overlay itself stays bounded, and [dropRetainedDraftRevisions] releases them after the send.
+            if (pendingSendReservations.keys.none { it.storageKey == evicted }) {
+                pendingDraftRevisions.remove(evicted)
+            }
         }
+    }
+
+    /**
+     * Releases the revisions an overlay eviction retained for [storageKey]'s pending send once that send's reservation
+     * is gone and the storage's overlays are evicted: the retained entries then have no reader left, so the retention
+     * stays bounded by the sends in flight rather than accumulating historical keys.
+     */
+    private fun dropRetainedDraftRevisions(storageKey: String) {
+        if (pendingSendReservations.keys.any { it.storageKey == storageKey }) return
+        if (storageKey in pendingOverlaySourceOrder) return
+        pendingDraftRevisions.remove(storageKey)
     }
 
     private fun writeSavedOverlay(contactKey: String, text: String) {
         savedStateHandle[draftKey(contactKey)] = text
     }
 
-    private fun schedulePersistDraft(contactKey: String, text: String, source: DatabaseSource, editEpoch: Long) {
+    private fun schedulePersistDraft(
+        contactKey: String,
+        text: String,
+        source: DatabaseSource,
+        editEpoch: Long,
+        revision: Long = draftRevisionFor(source.sameStorageKey, contactKey),
+    ) {
         pendingDraftPersistence?.cancel()
         pendingDraftPersistence =
             safeLaunch(tag = "persistDraft") {
                 delay(DRAFT_PERSISTENCE_DELAY_MS)
-                persistDraft(contactKey, text, source, editEpoch)
+                persistDraft(contactKey, text, source, editEpoch, revision)
             }
     }
 
@@ -412,27 +551,33 @@ class MessageViewModel(
      */
     private fun persistDetachedDraft(contactKey: String, text: String, source: DatabaseSource) {
         val sourceEpoch = draftSourceEpoch
+        val storageKey = source.sameStorageKey
+        val revision = draftRevisionFor(storageKey, contactKey)
         safeLaunch(tag = "persistDetachedDraft") {
             draftPersistenceMutex.withLock {
                 if (draftSourceEpoch != sourceEpoch) return@withLock
-                if (pendingDraftOverlays[source]?.get(contactKey) != text) return@withLock
-                withContext(NonCancellable + ioDispatcher) {
-                    packetRepository.setDraft(contactKey, text, source)
-                }
+                if (pendingDraftOverlays[storageKey]?.get(contactKey) != text) return@withLock
+                writeDraftIfAdmitted(contactKey, text, source, revision)
             }
         }
     }
 
-    private suspend fun persistDraft(contactKey: String, text: String, source: DatabaseSource, editEpoch: Long) {
+    private suspend fun persistDraft(
+        contactKey: String,
+        text: String,
+        source: DatabaseSource,
+        editEpoch: Long,
+        revision: Long,
+    ) {
         draftPersistenceMutex.withLock {
             if (draftEditEpoch != editEpoch || draftContactKey != contactKey || draftSource != source) {
                 return@withLock
             }
-            if (pendingDraftOverlays[source]?.get(contactKey) != text) return@withLock
+            if (pendingDraftOverlays[source.sameStorageKey]?.get(contactKey) != text) return@withLock
             if (savedStateHandle.get<String>(draftKey(contactKey)) != text) return@withLock
             // The repository admits this only while the captured database is still the one the write reaches, so a
             // flush that straddles a handoff persists nothing into the replacement.
-            withContext(ioDispatcher) { packetRepository.setDraft(contactKey, text, source) }
+            writeDraftIfAdmitted(contactKey, text, source, revision)
         }
     }
 
@@ -486,15 +631,31 @@ class MessageViewModel(
     ): Boolean {
         draftEditEpoch += 1
         val editEpoch = draftEditEpoch
-        if (userEdit) advanceDraftRevision(source, contactKey)
+        val storageKey = source.sameStorageKey
+        if (userEdit) {
+            advanceDraftRevision(storageKey, contactKey)
+        } else {
+            // An adoption replaces the composer text without advancing the revision: name the stored draft it
+            // replaced so the next send's admitted clear can carry it.
+            storedDraftObservations[storageKey]
+                ?.get(contactKey)
+                ?.takeIf { it.revision == draftRevisionFor(storageKey, contactKey) && it.text != text }
+                ?.let { replaced ->
+                    adoptedDraftPriors.getOrPut(storageKey) { mutableMapOf() }[contactKey] = replaced.text
+                }
+        }
         consumeNavPrefill(source, contactKey)
         _draftMessage.value = text
         // Contact and token are captured here, while the keystroke is attributed — not after the debounce, when the
         // active database may already have moved on.
         _draftRestore.value = DraftRestore(contactKey, source, text, generation = draftGeneration)
-        recordPendingOverlay(source, contactKey, text)
+        recordPendingOverlay(storageKey, contactKey, text)
         writeSavedOverlay(contactKey, text)
-        schedulePersistDraft(contactKey, text, source, editEpoch)
+        // A pending submission clears or re-arms this exact revision's draft itself; a flush here would re-save the
+        // sent text after admission. User edits advance the revision first, so they still schedule their own flush.
+        if (!hasPendingSend(storageKey, contactKey)) {
+            schedulePersistDraft(contactKey, text, source, editEpoch)
+        }
         return true
     }
 
@@ -522,15 +683,17 @@ class MessageViewModel(
     }
 
     private fun clearDraftForOwner(contactKey: String, source: DatabaseSource) {
-        advanceDraftRevision(source, contactKey)
+        val storageKey = source.sameStorageKey
+        advanceDraftRevision(storageKey, contactKey)
         consumeNavPrefill(source, contactKey)
         _draftMessage.value = ""
         pendingDraftPersistence?.cancel()
         pendingDraftPersistence = null
         draftEditEpoch += 1
         val editEpoch = draftEditEpoch
+        val clearRevision = draftRevisionFor(storageKey, contactKey)
         _draftRestore.value = DraftRestore(contactKey, source, "", generation = draftGeneration)
-        recordPendingOverlay(source, contactKey, "")
+        recordPendingOverlay(storageKey, contactKey, "")
         writeSavedOverlay(contactKey, "")
         pendingDraftPersistence =
             safeLaunch(tag = "clearDraft") {
@@ -538,9 +701,9 @@ class MessageViewModel(
                     if (draftEditEpoch != editEpoch || draftContactKey != contactKey || draftSource != source) {
                         return@withLock
                     }
-                    if (pendingDraftOverlays[source]?.get(contactKey) != "") return@withLock
+                    if (pendingDraftOverlays[storageKey]?.get(contactKey) != "") return@withLock
                     if (savedStateHandle.get<String>(draftKey(contactKey)) != "") return@withLock
-                    withContext(ioDispatcher) { packetRepository.setDraft(contactKey, "", source) }
+                    writeDraftIfAdmitted(contactKey, "", source, clearRevision)
                 }
             }
     }
@@ -866,10 +1029,22 @@ class MessageViewModel(
      * null [owner] names the pre-first-restore generation-0 composer; a handoff rejects it. Once the synchronous
      * ownership check passes, the send is bound to the captured database source through its suspensions and
      * persistence, and [onAccepted] runs on the main dispatcher only after the queued row was admitted. The submission
-     * is reserved synchronously under the stable logical draft identity — source, conversation and the view model's
-     * draft edit revision — so a repeated Send or Enter action for the same draft is rejected while one is pending,
-     * including after screen recreation or a same-source round trip, while another identity can send concurrently. The
-     * reservation releases on acceptance, refusal, failure or cancellation, and only removes its own entry.
+     * is reserved synchronously under the stable logical draft identity — storage incarnation, conversation and the
+     * view model's draft edit revision — so a repeated Send or Enter action for the same draft is rejected while one is
+     * pending, including after screen recreation, a same-storage pool reopen or a same-storage round trip, while
+     * another identity can send concurrently. The reservation releases on acceptance, refusal, failure or cancellation,
+     * and only removes its own entry. The submission also creates a [DraftClear] synchronously for its submitted text
+     * and the positively known stored draft it edited past for that storage and conversation — an adoption's replaced
+     * value, or, when the composer had no observation yet, the stored draft read back from the admitted database before
+     * admission — passing it into the admitted queued save, which clears the stored draft in the send's own database
+     * write while the token is live and the stored text equals that prior draft or matches the submission modulo
+     * surrounding whitespace — so an acceptance that settles after the composer switched databases stays durable for a
+     * fresh view model without touching an unrelated stored draft. A newer user edit or clear invalidates the clear
+     * before advancing the revision, so an earlier delayed admission cannot remove a draft the user changed away and
+     * back. The finally block invalidates the token before releasing the reservation so a block abandoned by a database
+     * timeout cannot clear a later draft, and a cancelled send never re-arms a flush that could overwrite the admitted
+     * clear with the old draft; a flush owned by another conversation never blocks the failed draft's detached
+     * recovery.
      */
     fun sendMessage(
         str: String,
@@ -880,58 +1055,140 @@ class MessageViewModel(
         onAccepted: (() -> Unit)? = null,
     ): Boolean {
         val expectedOwner = currentDraftOwner()?.takeIf { current -> ownerAdmitted(owner, current) }
-        val identity = pendingSendIdentity(expectedOwner, contactKey, replyId, replySource) ?: return false
-        val reservationId = ++nextPendingSendId
-        pendingSendReservations[identity] = reservationId
-        val expectedSource = identity.source
+        val reservation =
+            expectedOwner?.let { current ->
+                pendingSendIdentity(current, contactKey, replyId, replySource)?.let { it to current.source }
+            } ?: return false
+        val (identity, expectedSource) = reservation
+        val draftClear = DraftClear(str, priorStoredDraft(identity.storageKey, contactKey))
+        pendingSendReservations[identity] = draftClear
+        // The unflushed draft debounce carries exactly this submission's stored text: cancel it here so its delayed
+        // write cannot land after the send's admitted clear and restore the sent draft. A send that never retires
+        // the draft re-arms the flush in its finally, unless a newer edit scheduled a later one meanwhile.
+        val supersededFlush = pendingDraftPersistence
+        pendingDraftPersistence = null
+        supersededFlush?.cancel()
         safeLaunch(errorEvents = sendErrorEvents, tag = "sendMessage") {
+            var accepted = false
+            var cancelled = false
             try {
                 if (packetRepository.activeSource() != expectedSource) return@safeLaunch
-                val outcome = sendMessageUseCase.invoke(str, contactKey, replyId, expectedSource)
-                if (outcome is SendMessageOutcome.Queued) {
-                    settleAcceptedDraft(identity, str)
+                // The reservation carries the prior stored draft known at action time. A send admitted before the
+                // conversation's first load read resolved has no observation yet: learn the stored draft from the
+                // admitted database here, so the clear still carries the draft the user edited past.
+                if (
+                    draftClear.priorStoredDraft == null &&
+                    storedDraftObservations[identity.storageKey]?.get(contactKey) == null
+                ) {
+                    val observed = packetRepository.getDraft(contactKey, expectedSource)
+                    if (observed != null) draftClear.resolvePriorStoredDraft(observed)
+                }
+                // The token rides into the admitted queued save, which clears the stored draft in the send's own
+                // transaction while the token is live and the stored draft matches the submission modulo surrounding
+                // whitespace: an acceptance that settles after the composer switched databases is still durable for a
+                // fresh view model, and a stored draft a newer edit already replaced does not match and survives.
+                val outcome =
+                    sendMessageUseCase.invoke(
+                        str,
+                        contactKey,
+                        replyId,
+                        expectedSource,
+                        clearDraftMatching = draftClear,
+                    )
+                accepted = outcome is SendMessageOutcome.Queued
+                if (accepted) {
+                    settleAcceptedDraft(identity, expectedSource, str)
                     onAccepted?.invoke()
                 }
                 reportTransparentMode(outcome)
+            } catch (e: CancellationException) {
+                // Cancellation can arrive after durable admission retired the stored draft: re-arming a flush here
+                // would write the old text back and make a fresh view model offer an already-queued message again.
+                cancelled = true
+                throw e
             } finally {
-                if (pendingSendReservations[identity] == reservationId) {
+                // Retire the token before releasing the reservation: a database block abandoned by its timeout may
+                // still finish independently and must not clear a draft written after this send released ownership.
+                draftClear.invalidate()
+                if (pendingSendReservations[identity] === draftClear) {
                     pendingSendReservations.remove(identity)
+                }
+                dropRetainedDraftRevisions(identity.storageKey)
+                // A flush another conversation scheduled (or a completed job this field still holds) must not block
+                // this draft's recovery: the pending text re-arms through the detached writer when the composer has
+                // moved on, and is rescheduled only when no live flush still owns this conversation's draft.
+                val pendingFlushOwnsThisDraft =
+                    pendingDraftPersistence?.isActive == true && draftContactKey == contactKey
+                if (!accepted && !cancelled && !pendingFlushOwnsThisDraft) {
+                    rearmPendingDraftPersistence(identity.storageKey, contactKey)
                 }
             }
         }
         return true
     }
 
-    private fun settleAcceptedDraft(reservation: DraftIdentity, acceptedText: String) {
-        val source = reservation.source
-        val contact = reservation.contactKey
-        if (draftRevisionFor(source, contact) != reservation.revision) return
-        if (draftContactKey == contact && draftSource == source) {
-            settleVisibleAcceptedDraft(source, contact, acceptedText)
+    /**
+     * Re-arms the debounced persistence of a draft whose send did not retire it. The composer may have moved to a fresh
+     * pool over the same storage while the send was in flight, so the write targets the live source for that storage,
+     * or the detached writer when the screen is on another conversation; a screen on another storage retains the
+     * overlay for its next load instead.
+     */
+    private fun rearmPendingDraftPersistence(storageKey: String, contactKey: String) {
+        val pendingText = pendingDraftOverlays[storageKey]?.get(contactKey) ?: return
+        val liveSource = draftSource?.takeIf { it.sameStorageKey == storageKey } ?: return
+        if (draftContactKey == contactKey) {
+            schedulePersistDraft(contactKey, pendingText, liveSource, draftEditEpoch)
         } else {
-            clearAcceptedOverlay(source, contact, acceptedText)
+            persistDetachedDraft(contactKey, pendingText, liveSource)
+        }
+    }
+
+    private fun settleAcceptedDraft(reservation: DraftIdentity, expectedSource: DatabaseSource, acceptedText: String) {
+        val storageKey = reservation.storageKey
+        val contact = reservation.contactKey
+        if (draftRevisionFor(storageKey, contact) != reservation.revision) return
+        val liveSource = draftSource?.takeIf { draftContactKey == contact && it.sameStorageKey == storageKey }
+        if (liveSource != null) {
+            settleVisibleAcceptedDraft(liveSource, contact, acceptedText)
+        } else {
+            clearAcceptedOverlay(expectedSource, contact, acceptedText)
         }
     }
 
     private fun settleVisibleAcceptedDraft(source: DatabaseSource, contactKey: String, acceptedText: String) {
-        val overlay = pendingDraftOverlays[source]?.get(contactKey)
+        val storageKey = source.sameStorageKey
+        val normalizedAccepted = acceptedText.trim()
+        val matchedOwnedPrefill = isPendingNavPrefill(source, contactKey, acceptedText)
+        if (matchedOwnedPrefill) consumeNavPrefill(source, contactKey)
+        val overlay = pendingDraftOverlays[storageKey]?.get(contactKey)
         val materialized =
             _draftMessage.value
-                ?: _draftRestore.value?.takeIf { !it.reset && it.contactKey == contactKey && it.source == source }?.text
-        val normalizedAccepted = acceptedText.trim()
-        if (materialized != null && materialized.trim() != normalizedAccepted) return
+                ?: _draftRestore.value
+                    ?.takeIf {
+                        !it.reset && it.contactKey == contactKey && it.source?.sameStorageKey == storageKey
+                    }
+                    ?.text
+        val materializedMatches = materialized == null || materialized.trim() == normalizedAccepted
+        // A matched still-owned prefill is the accepted draft even when the load already published a different stored
+        // draft into the view model; no newer edit can share its revision because edits advance and invalidate it.
+        if (!materializedMatches && !matchedOwnedPrefill) return
         if (overlay != null && overlay.trim() != normalizedAccepted) return
         clearDraftForOwner(contactKey, source)
     }
 
     private fun clearAcceptedOverlay(source: DatabaseSource, contactKey: String, acceptedText: String) {
-        val retained = pendingDraftOverlays[source]?.get(contactKey)
+        val storageKey = source.sameStorageKey
+        val liveSource = draftSource?.takeIf { it.sameStorageKey == storageKey }
+        val prefillSource = liveSource ?: source
+        if (isPendingNavPrefill(prefillSource, contactKey, acceptedText)) {
+            consumeNavPrefill(prefillSource, contactKey)
+        }
+        val retained = pendingDraftOverlays[storageKey]?.get(contactKey)
         if (retained != null && retained.trim() != acceptedText.trim()) return
-        consumeNavPrefill(source, contactKey)
-        recordPendingOverlay(source, contactKey, "")
-        advanceDraftRevision(source, contactKey)
-        if (draftSource == source) {
-            persistDetachedDraft(contactKey, "", source)
+        recordPendingOverlay(storageKey, contactKey, "")
+        advanceDraftRevision(storageKey, contactKey)
+        if (liveSource != null) {
+            persistDetachedDraft(contactKey, "", liveSource)
         }
     }
 

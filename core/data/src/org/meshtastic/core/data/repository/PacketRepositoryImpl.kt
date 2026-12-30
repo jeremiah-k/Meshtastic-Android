@@ -65,6 +65,7 @@ import org.meshtastic.core.di.CoroutineDispatchers
 import org.meshtastic.core.model.ContactSettings
 import org.meshtastic.core.model.DataPacket
 import org.meshtastic.core.model.DatabaseSource
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.model.Message
 import org.meshtastic.core.model.MessageStatus
 import org.meshtastic.core.model.Node
@@ -280,6 +281,7 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         read: Boolean,
         filtered: Boolean,
         admittedSource: DatabaseSource?,
+        clearDraftMatching: DraftClear? = null,
     ): Pair<PersistedPacketId, MeshtasticDatabase>? {
         val packetToSave =
             RoomPacket(
@@ -300,7 +302,16 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         return withContext(dispatchers.io + NonCancellable) {
             dbManager.withDb { database ->
                 if (admittedSource != null && database.source != admittedSource) return@withDb null
-                val uuid = database.packetDao().insertAndGetId(packetToSave)
+                // The conditional clear rides the same admitted database as the insert, before the caller schedules
+                // anything: a database switch after this point cannot leave the sent draft stored.
+                val uuid =
+                    if (clearDraftMatching == null) {
+                        database.packetDao().insertAndGetId(packetToSave)
+                    } else {
+                        database
+                            .packetDao()
+                            .insertQueuedAndClearMatchingDraft(packetToSave, contactKey, clearDraftMatching)
+                    }
                 val id = PersistedPacketId(myNodeNum = myNodeNum, uuid = uuid)
                 if (packet.status == MessageStatus.QUEUED) {
                     queuedOwnership.recordQueuedSendOwner(database, mapOf(id to packet.id))
@@ -339,9 +350,19 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         read: Boolean,
         filtered: Boolean,
         source: DatabaseSource,
+        clearDraftMatching: DraftClear?,
     ): PersistedQueuedPacket? {
         val (id, database) =
-            tryInsertQueuedPacketRow(myNodeNum, contactKey, packet, receivedTime, read, filtered, source) ?: return null
+            tryInsertQueuedPacketRow(
+                myNodeNum = myNodeNum,
+                contactKey = contactKey,
+                packet = packet,
+                receivedTime = receivedTime,
+                read = read,
+                filtered = filtered,
+                admittedSource = source,
+                clearDraftMatching = clearDraftMatching,
+            ) ?: return null
         return PersistedQueuedPacket(id, database.queuedOwner.opaqueToken())
     }
 
@@ -1059,15 +1080,20 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         }
     }
 
-    override suspend fun setDraft(contactKey: String, draft: String, source: DatabaseSource?) {
+    override suspend fun setDraft(contactKey: String, draft: String, source: DatabaseSource?): Boolean {
+        var admitted = false
         withContext(dispatchers.io) {
             // The token is re-verified inside the admitted handle: a debounced flush captured under one database can
             // never enter the replacement database that answers the same contact key, whichever db is current when
             // the delay elapses or the write resumes.
             dbManager.withDb { database ->
-                if (database.source == source) database.packetDao().setDraft(contactKey, draft)
+                if (database.source == source) {
+                    database.packetDao().setDraft(contactKey, draft)
+                    admitted = true
+                }
             }
         }
+        return admitted
     }
 
     override suspend fun getDraft(contactKey: String, source: DatabaseSource?): String? = dbManager.withReadDb {

@@ -23,6 +23,7 @@ import kotlinx.coroutines.test.runTest
 import org.meshtastic.core.model.ContactKey
 import org.meshtastic.core.model.DataPacket
 import org.meshtastic.core.model.DatabaseSource
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.model.MessageStatus
 import org.meshtastic.core.model.Node
 import org.meshtastic.core.model.NodeAddress
@@ -51,6 +52,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SendMessageUseCaseTest {
@@ -170,6 +172,53 @@ class SendMessageUseCaseTest {
         useCase("persisted identity", "0${NodeAddress.ID_BROADCAST}", null)
 
         assertEquals(listOf(packetRepository.savedPackets.single().id), messageQueue.enqueued)
+    }
+
+    @Test
+    fun `a composer submission forwards its draft clear to the admitted save`() = runTest {
+        nodeRepository.setOurNode(Node(num = 1))
+        appPreferences.homoglyph.homoglyphEncodingEnabled.value = false
+        val source = packetRepository.currentMessageSource.first()
+
+        assertIs<SendMessageOutcome.Queued>(
+            useCase("Hello", "0${NodeAddress.ID_BROADCAST}", null, source, clearDraftMatching = DraftClear("Hello")),
+        )
+
+        assertEquals(
+            listOf(FakePacketRepository.AdmittedSave("0${NodeAddress.ID_BROADCAST}", source, "Hello")),
+            packetRepository.admittedSaves,
+        )
+    }
+
+    @Test
+    fun `a send without the composer binding requests no draft clear`() = runTest {
+        nodeRepository.setOurNode(Node(num = 1))
+        appPreferences.homoglyph.homoglyphEncodingEnabled.value = false
+        val source = packetRepository.currentMessageSource.first()
+
+        assertIs<SendMessageOutcome.Queued>(useCase("Hello", "0${NodeAddress.ID_BROADCAST}", null, source))
+
+        assertNull(packetRepository.admittedSaves.single().clearDraftMatching)
+    }
+
+    @Test
+    fun `a refused composer submission never reaches the admitted save`() = runTest {
+        nodeRepository.setOurNode(Node(num = 1))
+        cacheTransparentNode(ConnectionState.Connected)
+
+        assertEquals(
+            SendMessageOutcome.TransparentMode,
+            useCase(
+                "Hello",
+                "0${NodeAddress.ID_BROADCAST}",
+                null,
+                packetRepository.currentMessageSource.first(),
+                clearDraftMatching = DraftClear("Hello"),
+            ),
+        )
+
+        assertEquals(0, packetRepository.admittedSaves.size)
+        assertEquals(0, packetRepository.savedPackets.size)
     }
 
     @Test

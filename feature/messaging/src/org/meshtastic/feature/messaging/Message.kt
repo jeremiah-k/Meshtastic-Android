@@ -278,9 +278,14 @@ fun MessageScreen(
         val restore = draftRestore ?: return@LaunchedEffect
         if (restore.contactKey != contactKey) return@LaunchedEffect
         val source = restore.source ?: return@LaunchedEffect
+        // A newer publication (for example an accepted send's cleared draft) may have displaced this restore before
+        // the effect ran; applying a stale publication would reinstall stored or prefilled text over newer state.
+        if (viewModel.draftRestore.value != restore) return@LaunchedEffect
         val restoreOwner = MessageViewModel.DraftOwner(restore.contactKey, source, restore.generation)
         val current = messageInputState.text.toString()
         val appliedBefore = appliedGeneration
+        // Consumption is read live: acceptance may have consumed the prefill after this publication was emitted.
+        val livePrefill = restore.prefill?.takeIf { viewModel.isPendingNavPrefill(source, restore.contactKey, it) }
         val decision =
             decideDraftRestore(
                 ComposerDraftState(
@@ -296,7 +301,7 @@ fun MessageScreen(
                     storedText = restore.text,
                     generation = restore.generation,
                     reset = restore.reset,
-                    prefill = restore.prefill,
+                    prefill = livePrefill,
                 ),
             )
         when (decision) {
@@ -318,11 +323,14 @@ fun MessageScreen(
 
             is DraftRestoreDecision.ForwardEdit -> {
                 // An edit the snapshot collector has not drained yet stays ahead of the late publication and is
-                // reported exactly as a drained edit would be, consuming any pending prefill intent.
+                // reported exactly as a drained edit would be, consuming any pending prefill intent and advancing the
+                // field revision so a pending acceptance cannot clear the edit.
                 syncedFieldText = decision.text
                 adoptOwnership(restoreOwner)
                 appliedGeneration = restore.generation
-                viewModel.setDraftMessage(decision.text, restoreOwner)
+                if (viewModel.setDraftMessage(decision.text, restoreOwner)) {
+                    fieldRevision += 1
+                }
             }
 
             is DraftRestoreDecision.AdoptRefusedEdit -> {
@@ -568,7 +576,11 @@ fun MessageScreen(
                                         contactKey = contactKey,
                                     ) &&
                                     fieldRevision == sentRevision &&
-                                    messageInputState.text.toString().trim { it.isWhitespace() } == sentText
+                                    // The raw field text, not the trimmed submission, must still equal what was
+                                    // captured at submit: whitespace typed before a restore or the snapshot
+                                    // collector
+                                    // drains must survive the accepted send.
+                                    messageInputState.text.toString() == fieldText
                                 ) {
                                     syncedFieldText = ""
                                     fieldRevision += 1

@@ -17,6 +17,7 @@
 package org.meshtastic.core.testing.message
 
 import org.meshtastic.core.model.DatabaseSource
+import org.meshtastic.core.model.DraftClear
 import org.meshtastic.core.repository.usecase.SendMessageOutcome
 import org.meshtastic.core.repository.usecase.SendMessageUseCase
 
@@ -26,6 +27,9 @@ class FakeSendMessageUseCase : SendMessageUseCase {
 
     val sent = mutableListOf<Sent>()
     val sentSources = mutableListOf<DatabaseSource?>()
+
+    /** The submitted draft text each [invoke] carried, aligned with [sent]: null when no live token was passed. */
+    val sentDrafts = mutableListOf<String?>()
     var outcome: SendMessageOutcome = SendMessageOutcome.Queued(1)
     var failure: Throwable? = null
 
@@ -40,9 +44,11 @@ class FakeSendMessageUseCase : SendMessageUseCase {
         contactKey: String,
         replyId: Int?,
         expectedSource: DatabaseSource?,
+        clearDraftMatching: DraftClear?,
     ): SendMessageOutcome {
         sent += Sent(text, contactKey, replyId)
         sentSources += expectedSource
+        sentDrafts += clearDraftMatching?.text
         failure?.let { throw it }
         return outcome
     }
