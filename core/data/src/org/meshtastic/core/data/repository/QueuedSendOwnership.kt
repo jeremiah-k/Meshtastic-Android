@@ -23,8 +23,10 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import org.meshtastic.core.database.DatabaseProvider
 import org.meshtastic.core.database.MeshtasticDatabase
+import org.meshtastic.core.database.StorageRetirementSource
 import org.meshtastic.core.database.dao.ClaimedQueuedPacket
 import org.meshtastic.core.database.dao.PacketDao
 import org.meshtastic.core.model.ContactKey
@@ -65,6 +67,25 @@ internal data class QueuedRecoveryInfo(
 )
 
 /**
+ * One queued-send attempt's immutable identity: its row, owning storage, attempt packet ID, and the process-local
+ * monotonic token of its active claim or queued registration. A zero token denotes an unregistered status-only row.
+ */
+internal data class QueuedAttemptIdentity(
+    val id: PersistedPacketId,
+    val owner: DatabaseOwner,
+    val packetId: Int,
+    val attemptToken: Long,
+)
+
+/**
+ * Cheap immutable reference to the ownership state captured before a status operation suspends. Resolves one row's
+ * captured attempt identity without copying every active row or claim.
+ */
+internal fun interface QueuedAttemptLookup {
+    fun attempt(id: PersistedPacketId, owner: DatabaseOwner, fallbackPacketId: Int): QueuedAttemptIdentity
+}
+
+/**
  * Queued-send ownership registry for one repository. The stable backing storage each queued-send dispatch belongs to: a
  * claim runs only in the storage its row was queued in, so a uuid-colliding QUEUED row in another database can never be
  * claimed, stamped, or rolled back for someone else's work. Fresh saves and in-place resends register their row's
@@ -75,10 +96,14 @@ internal data class QueuedRecoveryInfo(
  * database settles when that storage is next current or reopened without retaining handles or writing to another
  * database. Database work is serialized per pool by the settlement layer; shared map transitions are guarded by a short
  * state lock and never held across database I/O. Active claims carry a process-local monotonic token so a stalled
- * completion from an earlier claim is rejected even when a replacement claim reuses the row's packet ID.
+ * completion from an earlier claim is rejected even when a replacement claim reuses the row's packet ID. A provider
+ * that can retire storage incarnations exposes the [StorageRetirementSource] capability; every ownership transition and
+ * wait drops entries bound to identities it no longer considers live.
  */
 @Suppress("TooManyFunctions") // Ownership registry operations mirror queued-send storage and recovery concerns.
 internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
+    private val retirementSource = dbManager as? StorageRetirementSource
+
     private data class PendingQueuedRecovery(val sequence: Long, val outcome: QueuedRecoveryOutcome)
 
     private data class ActiveClaimKey(val id: PersistedPacketId, val owner: DatabaseOwner)
@@ -91,11 +116,11 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         Settled,
     }
 
-    /** Row-id binding carries the attempt packet ID that registered it so cleanup never removes a replacement. */
-    private data class QueuedRowOwner(val owner: DatabaseOwner, val packetId: Int)
+    /** Row-id binding carries the registered attempt's packet ID and monotonic token for compare-and-remove cleanup. */
+    private data class QueuedRowOwner(val owner: DatabaseOwner, val packetId: Int, val token: Long)
 
-    /** Legacy packet-ID binding carries the row identity that registered it for the same compare-and-remove reason. */
-    private data class QueuedMeshOwner(val owner: DatabaseOwner, val rowId: PersistedPacketId)
+    /** Legacy packet-ID binding carries the row identity and token for compare-and-remove cleanup. */
+    private data class QueuedMeshOwner(val owner: DatabaseOwner, val rowId: PersistedPacketId, val token: Long)
 
     private data class QueuedSendState(
         val packetOwners: Map<PersistedPacketId, QueuedRowOwner> = emptyMap(),
@@ -111,31 +136,92 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         return active.owner == key.owner && active.packetId == key.attemptPacketId && active.token == key.attemptToken
     }
 
+    private fun QueuedSendState.attemptIdentity(id: PersistedPacketId, owner: DatabaseOwner): QueuedAttemptIdentity? {
+        val active = activeClaims[ActiveClaimKey(id, owner)]
+        if (active != null && active.owner == owner) {
+            return QueuedAttemptIdentity(id, owner, active.packetId, active.token)
+        }
+        val binding = packetOwners[id]
+        return if (binding != null && binding.owner == owner) {
+            QueuedAttemptIdentity(id, owner, binding.packetId, binding.token)
+        } else {
+            null
+        }
+    }
+
     private val queuedSendState = MutableStateFlow(QueuedSendState())
 
     /** Guards the shared ownership maps; never held across database I/O. */
     private val stateLock = SynchronizedObject()
 
-    /** Records the rows' owning storage bindings; a superseded database's registration never moves ownership. */
-    fun recordQueuedSendOwner(database: MeshtasticDatabase, bindings: Map<PersistedPacketId, Int>) {
+    /** Retirement revision the last completed prune pass observed; passes repeat only when it advances. */
+    private var lastPrunedRevision = -1L
+
+    /** Drops every binding, obligation, and claim bound to a storage incarnation the provider retired. */
+    private fun pruneRetiredLocked(state: QueuedSendState): QueuedSendState {
+        val source = retirementSource
+        // The revision is captured before scanning so a retirement concurrent with this pass stays pending for the next
+        // one instead of being marked processed by it; a pass runs only when that captured revision is fresh.
+        val revision = source?.storageRetirementRevision?.value?.takeIf { current -> current != lastPrunedRevision }
+        if (source == null || revision == null) return state
+        val pruned =
+            state.copy(
+                packetOwners =
+                state.packetOwners.filterValues { source.isStorageIdentityLive(it.owner.storageIdentity) },
+                meshPacketOwners =
+                state.meshPacketOwners.filterValues { source.isStorageIdentityLive(it.owner.storageIdentity) },
+                pendingRecoveries =
+                state.pendingRecoveries.filterKeys { source.isStorageIdentityLive(it.owner.storageIdentity) },
+                activeClaims = state.activeClaims.filterKeys { source.isStorageIdentityLive(it.owner.storageIdentity) },
+            )
+        if (pruned != state) {
+            // Updating the shared state releases any recovery waiters whose obligation was pruned.
+            queuedSendState.value = pruned
+        }
+        lastPrunedRevision = revision
+        return pruned
+    }
+
+    private fun prunedStateLocked(): QueuedSendState = pruneRetiredLocked(queuedSendState.value)
+
+    /** Whether [owner] still names a live storage incarnation tracked by the provider. */
+    fun isOwnerLive(owner: DatabaseOwner): Boolean =
+        retirementSource?.isStorageIdentityLive(owner.storageIdentity) ?: true
+
+    /**
+     * Records the rows' owning storage bindings; a superseded database's registration never moves ownership. Reusing
+     * the token of an unchanged binding keeps periodic enumeration from invalidating an in-flight status capture, while
+     * a resend registers a fresh token even when it reuses the packet ID.
+     */
+    fun recordQueuedSendOwner(
+        database: MeshtasticDatabase,
+        bindings: Map<PersistedPacketId, Int>,
+        preserveMatchingBinding: Boolean = false,
+    ) {
         val owner = database.queuedOwner
         synchronized(stateLock) {
-            if (dbManager.currentDb.value === database) {
-                val state = queuedSendState.value
+            if (dbManager.currentDb.value === database && isOwnerLive(owner)) {
+                val state = prunedStateLocked()
+                var nextToken = state.nextAttemptToken
+                val rowBindings = mutableMapOf<PersistedPacketId, QueuedRowOwner>()
+                val meshBindings = mutableMapOf<Int, QueuedMeshOwner>()
+                for ((id, packetId) in bindings) {
+                    val existing =
+                        if (preserveMatchingBinding) {
+                            state.packetOwners[id]?.takeIf {
+                                it.owner == owner && it.packetId == packetId
+                            }
+                        } else {
+                            null
+                        }
+                    val token = existing?.token ?: nextToken++
+                    rowBindings[id] = QueuedRowOwner(owner, packetId, token)
+                    if (packetId != 0) meshBindings[packetId] = QueuedMeshOwner(owner, id, token)
+                }
                 queuedSendState.value =
                     state.copy(
-                        packetOwners =
-                        state.packetOwners +
-                            bindings.mapValues { (id, packetId) -> QueuedRowOwner(owner, packetId) },
-                        meshPacketOwners =
-                        state.meshPacketOwners +
-                            bindings.mapNotNull { (id, packetId) ->
-                                packetId
-                                    .takeIf { it != 0 }
-                                    ?.let { packetId ->
-                                        packetId to QueuedMeshOwner(owner, id)
-                                    }
-                            },
+                        packetOwners = state.packetOwners + rowBindings,
+                        meshPacketOwners = state.meshPacketOwners + meshBindings,
                         activeClaims =
                         state.activeClaims.filterNot { (claimKey, _) ->
                             claimKey.id in bindings && claimKey.owner == owner
@@ -144,6 +230,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
                         state.pendingRecoveries.filterNot { (key, _) ->
                             key.id in bindings && key.owner == owner
                         },
+                        nextAttemptToken = nextToken,
                     )
             }
         }
@@ -161,6 +248,8 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         recorded: DatabaseOwner?,
         claim: suspend () -> ClaimedQueuedPacket?,
     ): QueuedClaim = when {
+        !isOwnerLive(owner) -> QueuedClaim.Unavailable
+
         row == null || (recorded != null && recorded != owner) -> QueuedClaim.Unavailable
 
         row.data.status != MessageStatus.QUEUED -> QueuedClaim.AlreadyHandled
@@ -180,11 +269,15 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
                                 PersistedPacketId(sibling.myNodeNum, sibling.uuid)
                             }
                         val attemptToken = acceptClaim(id, owner, packet.data.id, queuedSiblings)
-                        QueuedClaim.Claimed(
-                            persisted =
-                            PersistedPacket(id, packet.data, database.source, attemptToken = attemptToken),
-                            owner = owner,
-                        )
+                        if (attemptToken == null) {
+                            QueuedClaim.Unavailable
+                        } else {
+                            QueuedClaim.Claimed(
+                                persisted =
+                                PersistedPacket(id, packet.data, database.source, attemptToken = attemptToken),
+                                owner = owner,
+                            )
+                        }
                     } else {
                         QueuedClaim.AlreadyHandled
                     }
@@ -194,7 +287,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
 
     /** A consistent read of the registry's recorded owners and pending obligations. */
     fun snapshot(): QueuedSendOwnershipSnapshot = synchronized(stateLock) {
-        queuedSendState.value.let { state ->
+        prunedStateLocked().let { state ->
             QueuedSendOwnershipSnapshot(
                 packetOwners = state.packetOwners.mapValues { (_, binding) -> binding.owner },
                 meshPacketOwners = state.meshPacketOwners.mapValues { (_, binding) -> binding.owner },
@@ -205,7 +298,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
 
     /** A pending settlement for [id] owned by [owner], or null when none is active. */
     fun pendingRecovery(id: PersistedPacketId, owner: DatabaseOwner): QueuedRecoveryInfo? = synchronized(stateLock) {
-        val state = queuedSendState.value
+        val state = prunedStateLocked()
         state.pendingRecoveries.entries
             .filter { (key, _) -> key.id == id && key.owner == owner && state.matchesActive(key) }
             .maxByOrNull { it.value.sequence }
@@ -214,14 +307,14 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
 
     /** Whether [id] still owes an active recovery obligation to [owner]. */
     fun hasPendingRecovery(id: PersistedPacketId, owner: DatabaseOwner): Boolean = synchronized(stateLock) {
-        val state = queuedSendState.value
+        val state = prunedStateLocked()
         state.pendingRecoveries.keys.any { it.id == id && it.owner == owner && state.matchesActive(it) }
     }
 
     /** Whether a row or legacy packet ID owes an active recovery to the storage identified by [ownerToken]. */
     fun hasPendingRecoveryForOwnerToken(id: PersistedPacketId?, packetId: Int?, ownerToken: String): Boolean =
         synchronized(stateLock) {
-            val state = queuedSendState.value
+            val state = prunedStateLocked()
             state.pendingRecoveries.keys.any { key ->
                 val matchesRow = if (id != null) key.id == id else packetId != null && key.attemptPacketId == packetId
                 matchesRow && key.owner.opaqueToken() == ownerToken && state.matchesActive(key)
@@ -230,12 +323,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
 
     /** The attempt token currently owning [id] in [owner], or null when unclaimed. */
     fun activeClaimToken(id: PersistedPacketId, owner: DatabaseOwner): Long? = synchronized(stateLock) {
-        queuedSendState.value.activeClaims[ActiveClaimKey(id, owner)]?.takeIf { it.owner == owner }?.token
-    }
-
-    /** Whether any storage currently owns an active claim for [id]. */
-    fun hasActiveClaim(id: PersistedPacketId): Boolean = synchronized(stateLock) {
-        queuedSendState.value.activeClaims.keys.any { it.id == id }
+        prunedStateLocked().activeClaims[ActiveClaimKey(id, owner)]?.takeIf { it.owner == owner }?.token
     }
 
     /** Whether [attemptToken] is the active claim for the row and attempt packet ID in [owner]. */
@@ -245,12 +333,48 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         attemptPacketId: Int,
         attemptToken: Long,
     ): Boolean = synchronized(stateLock) {
-        val active = queuedSendState.value.activeClaims[ActiveClaimKey(id, owner)]
+        val active = prunedStateLocked().activeClaims[ActiveClaimKey(id, owner)]
         active != null &&
             active.owner == owner &&
             active.packetId == attemptPacketId &&
             active.token == attemptToken &&
             attemptToken != 0L
+    }
+
+    /** Captures [id]'s current attempt identity in [owner], or a zero-token identity when none is registered. */
+    fun captureAttempt(id: PersistedPacketId, owner: DatabaseOwner, fallbackPacketId: Int = 0): QueuedAttemptIdentity =
+        synchronized(stateLock) {
+            val state = prunedStateLocked()
+            state.attemptIdentity(id, owner) ?: QueuedAttemptIdentity(id, owner, fallbackPacketId, 0L)
+        }
+
+    /**
+     * Captures a cheap immutable reference to the current ownership state before a status operation suspends, so each
+     * matching row can resolve its pre-suspension attempt identity without copying every active row.
+     */
+    fun captureAttemptLookup(): QueuedAttemptLookup = synchronized(stateLock) {
+        val state = prunedStateLocked()
+        QueuedAttemptLookup { id, owner, fallbackPacketId ->
+            state.attemptIdentity(id, owner) ?: QueuedAttemptIdentity(id, owner, fallbackPacketId, 0L)
+        }
+    }
+
+    /**
+     * Whether [identity] was superseded before its status write could land. A zero-token capture is superseded as soon
+     * as any attempt registers, so a late ACK that starts after settlement still applies while no attempt owns the row.
+     * A registered capture fails closed when no attempt currently owns the row or a different packet ID or token owns
+     * it, so a delayed write can never overwrite another completed attempt that reused the row or packet ID.
+     */
+    fun isAttemptSuperseded(identity: QueuedAttemptIdentity): Boolean = synchronized(stateLock) {
+        val state = prunedStateLocked()
+        val current = state.attemptIdentity(identity.id, identity.owner)
+        if (identity.attemptToken == 0L) {
+            current != null
+        } else {
+            current == null ||
+                current.packetId != identity.packetId ||
+                current.attemptToken != identity.attemptToken
+        }
     }
 
     /**
@@ -262,8 +386,9 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         owner: DatabaseOwner,
         packetId: Int,
         otherQueuedRows: List<PersistedPacketId>,
-    ): Long = synchronized(stateLock) {
-        val state = queuedSendState.value
+    ): Long? = synchronized(stateLock) {
+        val state = prunedStateLocked()
+        if (!isOwnerLive(owner)) return@synchronized null
         val token = state.nextAttemptToken
         val retired = state.retireBindings(id, packetId, owner, otherQueuedRows)
         queuedSendState.value =
@@ -289,7 +414,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         attemptToken: Long,
         clearRecoveries: Boolean = true,
     ): Boolean = synchronized(stateLock) {
-        val state = queuedSendState.value
+        val state = prunedStateLocked()
         val claimKey = ActiveClaimKey(id, owner)
         val active = state.activeClaims[claimKey]
         val matches =
@@ -315,21 +440,6 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         }
     }
 
-    /** Clears the active claim and pending obligations for [id] in [owner] after a terminal status write. */
-    fun clearClaimState(id: PersistedPacketId, owner: DatabaseOwner): Boolean = synchronized(stateLock) {
-        val state = queuedSendState.value
-        val claimKey = ActiveClaimKey(id, owner)
-        val active = state.activeClaims[claimKey]
-        val cleared = active?.owner == owner
-        queuedSendState.value =
-            state.copy(
-                activeClaims = if (cleared) state.activeClaims - claimKey else state.activeClaims,
-                pendingRecoveries =
-                state.pendingRecoveries.filterNot { (key, _) -> key.id == id && key.owner == owner },
-            )
-        cleared
-    }
-
     /**
      * Clears only the attempt identified by [attemptPacketId] and [attemptToken], leaving a newer attempt that is
      * already registered for [id] in [owner] intact. A stale recovery completion therefore cleans its own obligation
@@ -341,7 +451,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         attemptPacketId: Int,
         attemptToken: Long,
     ): Boolean = synchronized(stateLock) {
-        val state = queuedSendState.value
+        val state = prunedStateLocked()
         val claimKey = ActiveClaimKey(id, owner)
         val active = state.activeClaims[claimKey]
         val matches =
@@ -371,8 +481,8 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
      */
     fun recordPendingRecovery(key: QueuedRecoveryKey, outcome: QueuedRecoveryOutcome): Boolean =
         synchronized(stateLock) {
-            val state = queuedSendState.value
-            if (!state.matchesActive(key)) {
+            val state = prunedStateLocked()
+            if (!isOwnerLive(key.owner) || !state.matchesActive(key)) {
                 return@synchronized false
             }
             val withObligation =
@@ -399,8 +509,10 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
      * when another path settled the obligation first.
      */
     suspend fun awaitRecoveryOwner(id: PersistedPacketId, ownerToken: String): Boolean {
+        val retirementRevision = retirementSource?.storageRetirementRevision ?: flowOf(0L)
         val outcome =
-            combine(queuedSendState, dbManager.currentDb) { state, database ->
+            combine(queuedSendState, dbManager.currentDb, retirementRevision) { _, database, _ ->
+                val state = synchronized(stateLock) { prunedStateLocked() }
                 val pending =
                     state.pendingRecoveries.keys.any { key ->
                         key.id == id && key.owner.opaqueToken() == ownerToken && state.matchesActive(key)
@@ -439,20 +551,21 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
     }
 
     /**
-     * Removes an attempt's ownership bindings only when they still belong to that owner, row, and attempt identity, so
-     * a colliding storage's or a newer attempt's replacement binding is never dropped. A mesh packet-ID binding
-     * survives when another queued row in the same storage still carries that ID, and is rebound to that row.
+     * Removes only [attempt]'s ownership bindings and active/pending claim state, so a newer resend that reused the
+     * row, packet ID, or storage during a suspending sibling read is never cleared. A mesh packet-ID binding survives
+     * when another queued row in the same storage still carries that ID, and is rebound to that row.
      */
-    suspend fun retireAttemptOwnership(
-        database: MeshtasticDatabase,
-        id: PersistedPacketId,
-        attemptPacketId: Int,
-        owner: DatabaseOwner,
-    ) {
-        val siblings = retirementSiblingsIfRetire(database.packetDao(), id, attemptPacketId) ?: return
+    suspend fun retireAttemptOwnership(database: MeshtasticDatabase, attempt: QueuedAttemptIdentity) {
+        val siblings = retirementSiblingsIfRetire(database.packetDao(), attempt.id, attempt.packetId) ?: return
         if (dbManager.currentDb.value === database) {
-            retireAttemptOwnershipBindings(id, attemptPacketId, owner, siblings)
-            clearClaimState(id, owner)
+            retireAttemptOwnershipBindings(
+                attempt.id,
+                attempt.packetId,
+                attempt.owner,
+                siblings,
+                attempt.attemptToken,
+            )
+            clearAttemptClaimState(attempt.id, attempt.owner, attempt.packetId, attempt.attemptToken)
         }
     }
 
@@ -494,9 +607,11 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         attemptPacketId: Int,
         owner: DatabaseOwner,
         otherQueuedRows: List<PersistedPacketId>,
+        attemptToken: Long,
     ) {
         synchronized(stateLock) {
-            queuedSendState.value = queuedSendState.value.retireBindings(id, attemptPacketId, owner, otherQueuedRows)
+            val state = prunedStateLocked()
+            queuedSendState.value = state.retireBindings(id, attemptPacketId, owner, otherQueuedRows, attemptToken)
         }
     }
 
@@ -505,30 +620,38 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         attemptPacketId: Int,
         owner: DatabaseOwner,
         otherQueuedRows: List<PersistedPacketId>,
+        expectedToken: Long? = null,
     ): QueuedSendState {
         val rowBinding = packetOwners[id]
         val meshBinding = if (attemptPacketId != 0) meshPacketOwners[attemptPacketId] else null
+        val rowMatches =
+            rowBinding?.owner == owner &&
+                rowBinding.packetId == attemptPacketId &&
+                (expectedToken == null || rowBinding.token == expectedToken)
+        val meshMatches =
+            meshBinding != null &&
+                meshBinding.owner == owner &&
+                meshBinding.rowId == id &&
+                (expectedToken == null || meshBinding.token == expectedToken)
         val updatedMesh =
             when {
-                meshBinding == null || meshBinding.owner != owner || meshBinding.rowId != id -> meshPacketOwners
+                !meshMatches -> meshPacketOwners
 
-                otherQueuedRows.isNotEmpty() ->
-                    meshPacketOwners + (attemptPacketId to QueuedMeshOwner(owner, otherQueuedRows.first()))
+                otherQueuedRows.isNotEmpty() -> {
+                    val sibling = otherQueuedRows.first()
+                    val siblingToken = packetOwners[sibling]?.takeIf { it.owner == owner }?.token ?: 0L
+                    meshPacketOwners + (attemptPacketId to QueuedMeshOwner(owner, sibling, siblingToken))
+                }
 
                 else -> meshPacketOwners - attemptPacketId
             }
-        val updatedRows =
-            if (rowBinding?.owner == owner && rowBinding.packetId == attemptPacketId) {
-                packetOwners - id
-            } else {
-                packetOwners
-            }
+        val updatedRows = if (rowMatches) packetOwners - id else packetOwners
         return copy(packetOwners = updatedRows, meshPacketOwners = updatedMesh)
     }
 
     fun forgetOwnedRows(owner: DatabaseOwner, predicate: (PersistedPacketId) -> Boolean) {
         synchronized(stateLock) {
-            val state = queuedSendState.value
+            val state = prunedStateLocked()
             queuedSendState.value =
                 state.copy(
                     packetOwners =
@@ -555,11 +678,21 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
 
     private data class RecoveryStep(val queuedPacketId: Int?, val retirement: List<PersistedPacketId>?)
 
-    private suspend fun <T> MeshtasticDatabase.fencedRecovery(block: suspend (PacketDao) -> T): RecoveryWrite<T> {
+    private data class AppliedRetirement(
+        val id: PersistedPacketId,
+        val attemptPacketId: Int,
+        val attemptToken: Long,
+        val siblings: List<PersistedPacketId>,
+    )
+
+    private suspend fun <T> MeshtasticDatabase.fencedRecovery(
+        owner: DatabaseOwner,
+        block: suspend (PacketDao) -> T,
+    ): RecoveryWrite<T> {
         val database = this
         return database.useWriterConnection { transactor ->
             transactor.immediateTransaction {
-                if (dbManager.currentDb.value !== database) {
+                if (dbManager.currentDb.value !== database || !isOwnerLive(owner)) {
                     RecoveryWrite.Superseded
                 } else {
                     RecoveryWrite.Applied(block(database.packetDao()))
@@ -574,7 +707,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         pendingRecovery: PendingQueuedRecovery,
     ): RecoveryWrite<RecoveryStep> = when (val outcome = pendingRecovery.outcome) {
         QueuedRecoveryOutcome.Requeue ->
-            database.fencedRecovery { dao ->
+            database.fencedRecovery(key.owner) { dao ->
                 val row = dao.getPacketByPersistedId(key.id.myNodeNum, key.id.uuid)
                 val restored =
                     row != null && dao.rollbackEnroutePacket(key.id.myNodeNum, key.id.uuid, key.attemptPacketId)
@@ -588,7 +721,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
             }
 
         QueuedRecoveryOutcome.Fail ->
-            database.fencedRecovery { dao ->
+            database.fencedRecovery(key.owner) { dao ->
                 dao.failEnroutePacket(key.id.myNodeNum, key.id.uuid, key.attemptPacketId)
                 val row = dao.getPacketByPersistedId(key.id.myNodeNum, key.id.uuid)
                 val queued = row?.data?.status == MessageStatus.QUEUED && row.packetId == key.attemptPacketId
@@ -612,7 +745,8 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         val pending =
             if (dbManager.currentDb.value === database) {
                 synchronized(stateLock) {
-                    val state = queuedSendState.value
+                    val state = prunedStateLocked()
+                    if (!isOwnerLive(owner)) return@synchronized emptyMap()
                     val candidates = state.pendingRecoveries.filterKeys { it.owner == owner }
                     val valid = candidates.filterKeys { state.matchesActive(it) }
                     val staleKeys = candidates.keys - valid.keys
@@ -630,7 +764,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         if (pending.isEmpty()) return
         val applied = mutableListOf<Pair<QueuedRecoveryKey, PendingQueuedRecovery>>()
         val recoveredQueuedRows = mutableMapOf<PersistedPacketId, Int>()
-        val retirements = mutableListOf<Triple<PersistedPacketId, Int, List<PersistedPacketId>>>()
+        val retirements = mutableListOf<AppliedRetirement>()
         for ((key, pendingRecovery) in pending) {
             when (val result = applyPendingRecovery(database, key, pendingRecovery)) {
                 RecoveryWrite.Superseded -> break
@@ -639,7 +773,7 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
                     applied += key to pendingRecovery
                     result.value.queuedPacketId?.let { recoveredQueuedRows[key.id] = it }
                     result.value.retirement?.let { siblings ->
-                        retirements += Triple(key.id, key.attemptPacketId, siblings)
+                        retirements += AppliedRetirement(key.id, key.attemptPacketId, key.attemptToken, siblings)
                     }
                 }
             }
@@ -654,11 +788,11 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
         owner: DatabaseOwner,
         applied: List<Pair<QueuedRecoveryKey, PendingQueuedRecovery>>,
         recoveredQueuedRows: Map<PersistedPacketId, Int>,
-        retirements: List<Triple<PersistedPacketId, Int, List<PersistedPacketId>>>,
+        retirements: List<AppliedRetirement>,
     ) {
         synchronized(stateLock) {
-            if (dbManager.currentDb.value === database) {
-                val state = queuedSendState.value
+            if (dbManager.currentDb.value === database && isOwnerLive(owner)) {
+                val state = prunedStateLocked()
                 val appliedKeys =
                     applied
                         .filter { (key, recovery) -> state.pendingRecoveries[key]?.sequence == recovery.sequence }
@@ -679,21 +813,34 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
                         }
                     }
                 }
-                retirements.forEach { (id, attemptPacketId, siblings) ->
-                    updated = updated.retireBindings(id, attemptPacketId, owner, siblings)
+                retirements.forEach { retirement ->
+                    updated =
+                        updated.retireBindings(
+                            retirement.id,
+                            retirement.attemptPacketId,
+                            owner,
+                            retirement.siblings,
+                            retirement.attemptToken,
+                        )
                 }
-                val recoveredRowOwners = recoveredQueuedRows.mapValues { (_, packetId) ->
-                    QueuedRowOwner(owner, packetId)
-                }
+                var nextToken = updated.nextAttemptToken
+                val recoveredRowOwners =
+                    recoveredQueuedRows.entries.associate { (id, packetId) ->
+                        val token = nextToken++
+                        id to QueuedRowOwner(owner, packetId, token)
+                    }
                 val recoveredMeshOwners =
                     recoveredQueuedRows
                         .filter { it.value != 0 }
                         .entries
-                        .associate { (id, packetId) -> packetId to QueuedMeshOwner(owner, id) }
+                        .associate { (id, packetId) ->
+                            packetId to QueuedMeshOwner(owner, id, recoveredRowOwners.getValue(id).token)
+                        }
                 updated =
                     updated.copy(
                         packetOwners = updated.packetOwners + recoveredRowOwners,
                         meshPacketOwners = updated.meshPacketOwners + recoveredMeshOwners,
+                        nextAttemptToken = nextToken,
                     )
                 queuedSendState.value = updated
             }

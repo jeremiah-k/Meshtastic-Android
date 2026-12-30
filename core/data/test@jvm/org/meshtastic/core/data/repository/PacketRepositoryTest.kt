@@ -2994,6 +2994,259 @@ class PacketRepositoryTest : CommonPacketRepositoryTest() {
             )
         }
 
+    @Test
+    fun `retiring a storage releases its deferred sender and prunes its claim and recovery`() =
+        runTest(testDispatcher) {
+            val contact = "0^all"
+            val dbA = dbProvider.currentDb.value
+            val dbB = getInMemoryDatabaseBuilder().build()
+            try {
+                val savedA = repository.saveQueuedPacket(0, contact, queuedPacket(1, "unsent in A"), 1L)
+                val claimA = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(savedA.id, savedA.ownerToken))
+                dbProvider.switchTo(dbB)
+                val rowB = seedRow(dbB, contact, uuid = savedA.id.uuid, text = "queued in B", packetId = 1)
+                assertEquals(
+                    QueuedSettlementOutcome.Deferred,
+                    repository.rollbackEnroutePacket(claimA, refusedBeforeSend = true),
+                )
+
+                val waiter = async { repository.awaitQueuedSendRecovery(savedA.id, savedA.ownerToken) }
+                assertFalse(waiter.isCompleted, "a transient switch must leave the sender waiting")
+
+                dbProvider.retireStorage(dbA.storageIdentity)
+
+                assertFalse(waiter.await(), "retiring the storage settles the obligation without applying it")
+                assertFalse(
+                    repository.awaitQueuedSendRecovery(savedA.id, savedA.ownerToken),
+                    "a waiter started after retirement settles immediately",
+                )
+                assertEquals(
+                    QueuedSettlementOutcome.Rejected,
+                    repository.rollbackEnroutePacket(claimA, refusedBeforeSend = true),
+                )
+                assertEquals(QueuedSettlementOutcome.Rejected, repository.markQueuedPacketFailed(claimA))
+                assertNull(repository.getActiveAttemptToken(savedA.id))
+                assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(savedA.id, savedA.ownerToken))
+                assertEquals(
+                    MessageStatus.ENROUTE,
+                    dbA.packetDao().getPacketByPersistedId(0, savedA.id.uuid)?.data?.status,
+                )
+                assertEquals(
+                    MessageStatus.QUEUED,
+                    dbB.packetDao().getPacketByPersistedId(0, rowB.uuid)?.data?.status,
+                )
+
+                val queuedB = repository.getQueuedPackets().single()
+                assertEquals(rowB, queuedB.id)
+                val claimB = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(queuedB.id, queuedB.ownerToken))
+                assertEquals(dbB.source, claimB.source)
+            } finally {
+                closeAll(dbProvider, dbA, dbB)
+            }
+        }
+
+    @Test
+    fun `retiring a storage prunes its queued row and packet id bindings`() = runTest(testDispatcher) {
+        val contact = "0^all"
+        val dbA = dbProvider.currentDb.value
+        val dbB = getInMemoryDatabaseBuilder().build()
+        try {
+            val savedA = repository.saveQueuedPacket(0, contact, queuedPacket(2, "queued in A"), 1L)
+            dbProvider.switchTo(dbB)
+            dbProvider.retireStorage(dbA.storageIdentity)
+            seedRow(dbB, contact, uuid = savedA.id.uuid, text = "replacement queued", packetId = 2)
+            val ownerB = DatabaseOwner(dbB.storageIdentity).opaqueToken()
+
+            assertIs<QueuedClaim.PendingRegistration>(
+                repository.claimQueuedPacket(savedA.id, ownerB),
+                "the retired storage's row binding must not refuse the replacement row",
+            )
+            assertIs<QueuedClaim.PendingRegistration>(
+                repository.claimQueuedPacketByPacketIdIfUnique(2, ownerB),
+                "the retired storage's packet-id binding must not refuse the replacement row",
+            )
+            val queued = repository.getQueuedPackets().single()
+            assertEquals(savedA.id, queued.id)
+            val claim = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(queued.id, queued.ownerToken))
+            assertEquals(dbB.source, claim.source)
+        } finally {
+            closeAll(dbProvider, dbA, dbB)
+        }
+    }
+
+    @Test
+    fun `retiring one storage leaves another owner's active claim and recovery independent`() =
+        runTest(testDispatcher) {
+            val contact = "0^all"
+            val dbA = dbProvider.currentDb.value
+            val dbB = getInMemoryDatabaseBuilder().build()
+            try {
+                val savedA = repository.saveQueuedPacket(0, contact, queuedPacket(1, "claimed in A"), 1L)
+                val claimA = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(savedA.id, savedA.ownerToken))
+                dbProvider.switchTo(dbB)
+                val savedB = repository.saveQueuedPacket(0, contact, queuedPacket(1, "claimed in B"), 2_000L)
+                assertEquals(savedA.id, savedB.id)
+                val claimB = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(savedB.id, savedB.ownerToken))
+
+                assertEquals(
+                    QueuedSettlementOutcome.Deferred,
+                    repository.rollbackEnroutePacket(claimA, refusedBeforeSend = true),
+                )
+                dbProvider.retireStorage(dbA.storageIdentity)
+
+                assertFalse(repository.awaitQueuedSendRecovery(savedA.id, savedA.ownerToken))
+                assertEquals(claimB.attemptToken, repository.getActiveAttemptToken(savedA.id))
+                assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(savedA.id, savedA.ownerToken))
+                assertEquals(
+                    MessageStatus.ENROUTE,
+                    dbB.packetDao().getPacketByPersistedId(0, savedB.id.uuid)?.data?.status,
+                )
+                assertEquals(
+                    QueuedSettlementOutcome.Applied,
+                    repository.rollbackEnroutePacket(claimB, refusedBeforeSend = true),
+                )
+                assertEquals(
+                    MessageStatus.QUEUED,
+                    dbB.packetDao().getPacketByPersistedId(0, savedB.id.uuid)?.data?.status,
+                )
+                val reclaimedB =
+                    assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(savedB.id, savedB.ownerToken))
+                assertEquals(dbB.source, reclaimedB.source)
+            } finally {
+                closeAll(dbProvider, dbA, dbB)
+            }
+        }
+
+    @Test
+    fun `a retired storage's late settlement cannot clear a recreated storage's replacement claim`() =
+        runTest(testDispatcher) {
+            val contact = "0^all"
+            val dbA = dbProvider.currentDb.value
+            val dbB = getInMemoryDatabaseBuilder().build()
+            val recreated = getInMemoryDatabaseBuilder().build()
+            try {
+                val savedA = repository.saveQueuedPacket(0, contact, queuedPacket(1, "old storage"), 1L)
+                val claimA = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(savedA.id, savedA.ownerToken))
+                dbProvider.switchTo(dbB)
+                assertEquals(
+                    QueuedSettlementOutcome.Deferred,
+                    repository.rollbackEnroutePacket(claimA, refusedBeforeSend = true),
+                )
+
+                dbProvider.retireStorage(dbA.storageIdentity)
+                recreated.storageIdentity = "${dbA.storageIdentity}#recreated"
+                dbProvider.switchTo(recreated)
+                seedRow(
+                    recreated,
+                    contact,
+                    uuid = savedA.id.uuid,
+                    text = "replacement in recreated storage",
+                    packetId = 1,
+                    receivedTime = 2_000L,
+                )
+                val queued = repository.getQueuedPackets().single()
+                assertEquals(savedA.id, queued.id)
+                val replacement =
+                    assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(queued.id, queued.ownerToken))
+                assertNotEquals(claimA.owner, replacement.owner)
+
+                assertEquals(
+                    QueuedSettlementOutcome.Rejected,
+                    repository.rollbackEnroutePacket(claimA, refusedBeforeSend = true),
+                )
+                assertEquals(QueuedSettlementOutcome.Rejected, repository.markQueuedPacketFailed(claimA))
+                assertFalse(
+                    repository.timeOutEnroutePacket(
+                        savedA.id,
+                        packetId = 1,
+                        routingError = 7,
+                        expectedAttemptToken = claimA.attemptToken,
+                    ),
+                )
+                assertFalse(repository.timeOutEnroutePacket(savedA.id, packetId = 1, routingError = 7))
+                assertEquals(replacement.attemptToken, repository.getActiveAttemptToken(savedA.id))
+                assertEquals(
+                    MessageStatus.ENROUTE,
+                    recreated.packetDao().getPacketByPersistedId(0, savedA.id.uuid)?.data?.status,
+                )
+
+                assertTrue(
+                    repository.timeOutEnroutePacket(
+                        savedA.id,
+                        packetId = 1,
+                        routingError = 9,
+                        expectedAttemptToken = replacement.attemptToken,
+                    ),
+                )
+                assertEquals(
+                    MessageStatus.ERROR,
+                    recreated.packetDao().getPacketByPersistedId(0, savedA.id.uuid)?.data?.status,
+                )
+            } finally {
+                closeAll(dbProvider, dbA, dbB, recreated)
+            }
+        }
+
+    @Test
+    fun `a waiter started after storage retirement settles without a prior ownership access`() =
+        runTest(testDispatcher) {
+            val contact = "0^all"
+            val dbA = dbProvider.currentDb.value
+            val dbB = getInMemoryDatabaseBuilder().build()
+            try {
+                val savedA = repository.saveQueuedPacket(0, contact, queuedPacket(1, "unsent in A"), 1L)
+                val claimA = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(savedA.id, savedA.ownerToken))
+                dbProvider.switchTo(dbB)
+                assertEquals(
+                    QueuedSettlementOutcome.Deferred,
+                    repository.rollbackEnroutePacket(claimA, refusedBeforeSend = true),
+                )
+
+                dbProvider.retireStorage(dbA.storageIdentity)
+                assertFalse(repository.awaitQueuedSendRecovery(savedA.id, savedA.ownerToken))
+                assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(savedA.id, savedA.ownerToken))
+            } finally {
+                closeAll(dbProvider, dbA, dbB)
+            }
+        }
+
+    @Test
+    fun `a late registration cannot revive a retired storage identity`() = runTest(testDispatcher) {
+        val contact = "0^all"
+        val db = dbProvider.currentDb.value
+        dbProvider.retireStorage(db.storageIdentity)
+
+        val saved = repository.saveQueuedPacket(0, contact, queuedPacket(1, "after retirement"), 1L)
+        assertEquals(
+            MessageStatus.QUEUED,
+            db.packetDao().getPacketByPersistedId(0, saved.id.uuid)?.data?.status,
+        )
+        assertEquals(listOf(saved), repository.getQueuedPackets())
+        assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(saved.id, saved.ownerToken))
+        assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacketByPacketIdIfUnique(1, saved.ownerToken))
+        assertEquals(
+            MessageStatus.QUEUED,
+            db.packetDao().getPacketByPersistedId(0, saved.id.uuid)?.data?.status,
+            "a retired identity cannot authorize a claim",
+        )
+
+        val enroute =
+            seedRow(
+                db,
+                contact,
+                uuid = 2L,
+                text = "enroute after retirement",
+                status = MessageStatus.ENROUTE,
+                packetId = 2,
+            )
+        assertFalse(repository.timeOutEnroutePacket(enroute, packetId = 2, routingError = 7))
+        assertEquals(
+            MessageStatus.ENROUTE,
+            db.packetDao().getPacketByPersistedId(0, enroute.uuid)?.data?.status,
+            "a retired identity cannot write a timeout",
+        )
+    }
+
     /** Our own queued reaction as the send path persists it. */
     private fun ourReaction() = Reaction(
         replyId = 42,
@@ -3053,18 +3306,26 @@ class PacketRepositoryTest : CommonPacketRepositoryTest() {
             .also { it.storageIdentity = file.toString() }
     }
 
+    private interface StatusBarrierGate : SQLiteDriver {
+        val reached: CountDownLatch
+
+        fun arm()
+
+        fun releaseGate()
+    }
+
     /** Pauses the first matching statement on a prepared connection before it runs. */
     private class GatedSqliteDriver(private val delegate: SQLiteDriver, private val pauseOnSql: (String) -> Boolean) :
-        SQLiteDriver {
+        StatusBarrierGate {
         private val armed = AtomicBoolean(false)
-        val reached = CountDownLatch(1)
+        override val reached = CountDownLatch(1)
         private val release = CountDownLatch(1)
 
-        fun arm() {
+        override fun arm() {
             armed.set(true)
         }
 
-        fun releaseGate() {
+        override fun releaseGate() {
             release.countDown()
         }
 
@@ -3086,6 +3347,62 @@ class PacketRepositoryTest : CommonPacketRepositoryTest() {
                     }
                 }
             }
+        }
+    }
+
+    /** Pauses the first sibling-row read that follows a packet update, after the status write has landed. */
+    private class UpdateThenSiblingReadDriver(private val delegate: SQLiteDriver) : StatusBarrierGate {
+        private val armed = AtomicBoolean(false)
+        private val updateExecuted = AtomicBoolean(false)
+        private val paused = AtomicBoolean(false)
+        override val reached = CountDownLatch(1)
+        private val release = CountDownLatch(1)
+
+        override fun arm() {
+            updateExecuted.set(false)
+            paused.set(false)
+            armed.set(true)
+        }
+
+        override fun releaseGate() {
+            release.countDown()
+        }
+
+        override fun open(fileName: String): SQLiteConnection {
+            val connection = delegate.open(fileName)
+            return object : SQLiteConnection by connection {
+                override fun prepare(sql: String): SQLiteStatement {
+                    val statement = connection.prepare(sql)
+                    return object : SQLiteStatement by statement {
+                        override fun step(): Boolean {
+                            if (
+                                armed.get() &&
+                                updateExecuted.get() &&
+                                isPacketIdRead(sql) &&
+                                paused.compareAndSet(false, true)
+                            ) {
+                                reached.countDown()
+                                release.await()
+                            }
+                            val hasRow = statement.step()
+                            if (armed.get() && isPacketUpdate(sql)) updateExecuted.set(true)
+                            return hasRow
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun isPacketUpdate(sql: String): Boolean {
+            val trimmed = sql.trimStart()
+            return trimmed.startsWith("UPDATE", ignoreCase = true) &&
+                trimmed.contains("packet") &&
+                !trimmed.contains("contact_settings")
+        }
+
+        private fun isPacketIdRead(sql: String): Boolean {
+            val trimmed = sql.trimStart()
+            return trimmed.startsWith("SELECT", ignoreCase = true) && trimmed.contains("packet_id = ?")
         }
     }
 
@@ -3303,6 +3620,518 @@ class PacketRepositoryTest : CommonPacketRepositoryTest() {
                 dbB.close()
             }
         }
+
+    @Test
+    fun `a replacement claim that reuses the packet ID rejects null and stale tokens`() = runTest(testDispatcher) {
+        val contact = "0^all"
+        val db = dbProvider.currentDb.value
+        val saved = repository.saveQueuedPacket(0, contact, queuedPacket(1, "claimed"), 1L)
+        val first = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(saved.id, saved.ownerToken))
+        val requeued = assertNotNull(repository.resendMessage(saved.id.uuid, packetId = 1, source = db.source))
+        val second = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(requeued.id, requeued.ownerToken))
+        assertNotEquals(first.attemptToken, second.attemptToken)
+        assertEquals(1, second.packet.id, "the replacement reuses the mesh packet ID")
+
+        assertFalse(repository.timeOutEnroutePacket(saved.id, packetId = 1, routingError = 7))
+        assertFalse(
+            repository.timeOutEnroutePacket(
+                saved.id,
+                packetId = 1,
+                routingError = 7,
+                expectedAttemptToken = first.attemptToken,
+            ),
+        )
+        assertEquals(
+            QueuedSettlementOutcome.Rejected,
+            repository.rollbackEnroutePacket(first, refusedBeforeSend = true),
+        )
+        assertEquals(QueuedSettlementOutcome.Rejected, repository.markQueuedPacketFailed(first))
+        assertEquals(
+            MessageStatus.ENROUTE,
+            db.packetDao().getPacketByPersistedId(0, saved.id.uuid)?.data?.status,
+        )
+
+        assertTrue(
+            repository.timeOutEnroutePacket(
+                saved.id,
+                packetId = 1,
+                routingError = 7,
+                expectedAttemptToken = second.attemptToken,
+            ),
+        )
+        assertEquals(
+            MessageStatus.ERROR,
+            db.packetDao().getPacketByPersistedId(0, saved.id.uuid)?.data?.status,
+        )
+    }
+
+    @Test
+    fun `a stale status cleanup cannot clear a replacement claim`() = runTest(testDispatcher) {
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "updateMessageStatus(data)",
+            barrier = UpdateThenSiblingReadDriver(BusyTimeoutSQLiteDriver(BundledSQLiteDriver())),
+        ) { _, _, data ->
+            repository.updateMessageStatus(data.copy(status = MessageStatus.ERROR), MessageStatus.ERROR)
+        }
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "update",
+            barrier = UpdateThenSiblingReadDriver(BusyTimeoutSQLiteDriver(BundledSQLiteDriver())),
+        ) { _, _, data ->
+            repository.update(data.copy(status = MessageStatus.ERROR), routingError = 7)
+        }
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "updateMessageStatus(id)",
+            barrier = UpdateThenSiblingReadDriver(BusyTimeoutSQLiteDriver(BundledSQLiteDriver())),
+        ) { _, id, _ ->
+            repository.updateMessageStatus(id, MessageStatus.ERROR)
+        }
+    }
+
+    @Test
+    fun `a stale unclaimed status cleanup cannot clear a replacement claim`() = runTest(testDispatcher) {
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "updateMessageStatus(unclaimed)",
+            barrier = UpdateThenSiblingReadDriver(BusyTimeoutSQLiteDriver(BundledSQLiteDriver())),
+            seedUnclaimed = true,
+        ) { _, id, _ ->
+            repository.updateMessageStatus(id, MessageStatus.ERROR)
+        }
+    }
+
+    @Test
+    fun `a stale status cleanup cannot clear a replacement resend registration`() = runTest(testDispatcher) {
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "updateMessageStatus(registration)",
+            barrier = UpdateThenSiblingReadDriver(BusyTimeoutSQLiteDriver(BundledSQLiteDriver())),
+            claimBeforeRelease = false,
+        ) { _, id, _ ->
+            repository.updateMessageStatus(id, MessageStatus.ERROR)
+        }
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "updateMessageStatus(unclaimed registration)",
+            barrier = UpdateThenSiblingReadDriver(BusyTimeoutSQLiteDriver(BundledSQLiteDriver())),
+            seedUnclaimed = true,
+            claimBeforeRelease = false,
+        ) { _, id, _ ->
+            repository.updateMessageStatus(id, MessageStatus.ERROR)
+        }
+    }
+
+    @Test
+    fun `a status write suspended before its write cannot overwrite a replacement claim`() = runTest(testDispatcher) {
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "updateMessageStatus(id)",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "uuid = ?" in sql },
+            ),
+        ) { _, id, _ ->
+            repository.updateMessageStatus(id, MessageStatus.ERROR)
+        }
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "updateMessageStatus(data)",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "packet_id = ?" in sql },
+            ),
+        ) { _, _, data ->
+            repository.updateMessageStatus(data.copy(status = MessageStatus.ERROR), MessageStatus.ERROR)
+        }
+        assertStaleStatusInterleaving(
+            scope = this,
+            label = "update",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "packet_id = ?" in sql },
+            ),
+        ) { _, _, data ->
+            repository.update(data.copy(status = MessageStatus.ERROR), routingError = 7)
+        }
+    }
+
+    @Test
+    fun `a stale registered capture cannot overwrite a completed replacement attempt`() = runTest(testDispatcher) {
+        assertStaleCaptureBlockedAfterCompletedReplacement(
+            scope = this,
+            label = "updateMessageStatus(id)",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "uuid = ?" in sql },
+            ),
+        ) { _, id, _ ->
+            repository.updateMessageStatus(id, MessageStatus.DELIVERED)
+        }
+        assertStaleCaptureBlockedAfterCompletedReplacement(
+            scope = this,
+            label = "updateMessageStatus(data)",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "packet_id = ?" in sql },
+            ),
+        ) { _, _, data ->
+            repository.updateMessageStatus(data.copy(status = MessageStatus.DELIVERED), MessageStatus.DELIVERED)
+        }
+        assertStaleCaptureBlockedAfterCompletedReplacement(
+            scope = this,
+            label = "update",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "packet_id = ?" in sql },
+            ),
+        ) { _, _, data ->
+            repository.update(data.copy(status = MessageStatus.DELIVERED), routingError = 5)
+        }
+    }
+
+    @Test
+    fun `a status write on a superseded database handle is fenced and retires no claim`() = runTest(testDispatcher) {
+        assertSupersededHandleFenced(
+            scope = this,
+            label = "updateMessageStatus(id)",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "uuid = ?" in sql },
+            ),
+        ) { _, id, _ ->
+            repository.updateMessageStatus(id, MessageStatus.ERROR)
+        }
+        assertSupersededHandleFenced(
+            scope = this,
+            label = "updateMessageStatus(data)",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "packet_id = ?" in sql },
+            ),
+        ) { _, _, data ->
+            repository.updateMessageStatus(data.copy(status = MessageStatus.ERROR), MessageStatus.ERROR)
+        }
+        assertSupersededHandleFenced(
+            scope = this,
+            label = "update",
+            barrier =
+            GatedSqliteDriver(
+                BusyTimeoutSQLiteDriver(BundledSQLiteDriver()),
+                pauseOnSql = { sql -> "SELECT * FROM packet" in sql && "packet_id = ?" in sql },
+            ),
+        ) { _, _, data ->
+            repository.update(data.copy(status = MessageStatus.ERROR), routingError = 7)
+        }
+    }
+
+    /**
+     * Drives a terminal status write on one handle while a replacement resend and claim execute through a second handle
+     * on the same file. The barrier pauses either before the status write or at its post-write sibling cleanup read;
+     * both orderings must leave the replacement claim and storage ownership intact and allow rollback and settlement.
+     */
+    private suspend fun assertStaleStatusInterleaving(
+        scope: CoroutineScope,
+        label: String,
+        barrier: StatusBarrierGate,
+        seedUnclaimed: Boolean = false,
+        claimBeforeRelease: Boolean = true,
+        statusWrite: suspend (MeshtasticDatabase, PersistedPacketId, DataPacket) -> Unit,
+    ) {
+        val contact = "0^all"
+        val initial = dbProvider.currentDb.value
+        val dir = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "packetQueueStaleStatus-${Uuid.random()}"
+        FileSystem.SYSTEM.createDirectories(dir)
+        val file = dir / "a.db"
+        var oldHandle: MeshtasticDatabase? = null
+        var replacementHandle: MeshtasticDatabase? = null
+        var otherHandle: MeshtasticDatabase? = null
+        var statusUpdate: Deferred<Unit>? = null
+        try {
+            val oldDb = openFileBackedDatabase(file, barrier).also { oldHandle = it }
+            dbProvider.switchTo(oldDb)
+            val savedId: PersistedPacketId
+            val firstToken: Long?
+            if (seedUnclaimed) {
+                savedId =
+                    seedRow(
+                        oldDb,
+                        contact,
+                        uuid = 42L,
+                        text = "retry same id",
+                        status = MessageStatus.ENROUTE,
+                        packetId = 1,
+                    )
+                firstToken = null
+            } else {
+                val saved = repository.saveQueuedPacket(0, contact, queuedPacket(1, "retry same id"), 1L)
+                savedId = saved.id
+                firstToken =
+                    assertIs<QueuedClaim.Claimed>(
+                        repository.claimQueuedPacket(saved.id, saved.ownerToken),
+                    )
+                        .attemptToken
+            }
+            val siblingPacket = queuedPacket(1, "sibling").copy(from = "!bbbb0002", to = "!22222222")
+            val sibling = repository.saveQueuedPacket(0, "0!sibling", siblingPacket, 2L)
+
+            val otherDb = getInMemoryDatabaseBuilder().build().also { otherHandle = it }
+            dbProvider.switchTo(otherDb)
+            seedRow(
+                otherDb,
+                contact,
+                uuid = savedId.uuid,
+                text = "other storage",
+                status = MessageStatus.QUEUED,
+                packetId = 1,
+                receivedTime = 3L,
+            )
+            val otherQueued = repository.getQueuedPackets().single()
+            val otherClaim =
+                assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(otherQueued.id, otherQueued.ownerToken))
+
+            dbProvider.switchTo(oldDb)
+            val row = assertNotNull(oldDb.packetDao().getPacketByPersistedId(0, savedId.uuid))
+            barrier.arm()
+            statusUpdate = scope.async(Dispatchers.IO) { statusWrite(oldDb, savedId, row.data) }
+            assertTrue(barrier.reached.await(5, TimeUnit.SECONDS), "$label: status write must reach its barrier")
+
+            val replacementDb = openFileBackedDatabase(file).also { replacementHandle = it }
+            assertEquals(oldDb.storageIdentity, replacementDb.storageIdentity)
+            dbProvider.switchTo(replacementDb)
+            val requeued =
+                assertNotNull(repository.resendMessage(savedId.uuid, packetId = 1, source = replacementDb.source))
+            val replacementBeforeRelease =
+                if (claimBeforeRelease) {
+                    val claimed =
+                        assertIs<QueuedClaim.Claimed>(
+                            repository.claimQueuedPacket(requeued.id, requeued.ownerToken),
+                        )
+                    firstToken?.let { assertNotEquals(it, claimed.attemptToken) }
+                    claimed
+                } else {
+                    null
+                }
+
+            dbProvider.switchTo(oldDb)
+            barrier.releaseGate()
+            withContext(Dispatchers.Default) { withTimeout(5_000L) { statusUpdate.await() } }
+
+            val replacement =
+                replacementBeforeRelease
+                    ?: run {
+                        assertNull(repository.getActiveAttemptToken(savedId))
+                        assertEquals(
+                            MessageStatus.QUEUED,
+                            oldDb.packetDao().getPacketByPersistedId(0, savedId.uuid)?.data?.status,
+                            "$label: the replacement resend must remain queued before claim",
+                        )
+                        val claimed =
+                            assertIs<QueuedClaim.Claimed>(
+                                repository.claimQueuedPacket(savedId, requeued.ownerToken),
+                                "$label: the replacement registration must survive the stale status completion",
+                            )
+                        firstToken?.let { assertNotEquals(it, claimed.attemptToken) }
+                        claimed
+                    }
+            assertEquals(
+                replacement.attemptToken,
+                repository.getActiveAttemptToken(savedId),
+                "$label: the replacement claim must survive the stale status completion",
+            )
+            assertEquals(
+                MessageStatus.ENROUTE,
+                oldDb.packetDao().getPacketByPersistedId(0, savedId.uuid)?.data?.status,
+                "$label: the replacement row status must survive",
+            )
+            assertEquals(
+                QueuedSettlementOutcome.Applied,
+                repository.rollbackEnroutePacket(replacement, refusedBeforeSend = true),
+                "$label: the replacement claim must still roll back",
+            )
+            assertEquals(
+                MessageStatus.QUEUED,
+                oldDb.packetDao().getPacketByPersistedId(0, savedId.uuid)?.data?.status,
+            )
+            val siblingClaim =
+                assertIs<QueuedClaim.Claimed>(
+                    repository.claimQueuedPacket(sibling.id, sibling.ownerToken),
+                    "$label: the sibling registration must survive",
+                )
+            assertEquals(oldDb.source, siblingClaim.source)
+            val reClaim =
+                assertIs<QueuedClaim.Claimed>(
+                    repository.claimQueuedPacket(savedId, requeued.ownerToken),
+                    "$label: the requeued replacement must remain claimable",
+                )
+            assertEquals(
+                QueuedSettlementOutcome.Applied,
+                repository.markQueuedPacketFailed(reClaim),
+                "$label: the replacement failure settlement must remain available",
+            )
+            assertEquals(MessageStatus.ERROR, oldDb.packetDao().getPacketByPersistedId(0, savedId.uuid)?.data?.status)
+            dbProvider.switchTo(otherDb)
+            assertEquals(
+                otherClaim.attemptToken,
+                repository.getActiveAttemptToken(savedId),
+                "$label: another storage's claim must survive",
+            )
+            assertEquals(
+                MessageStatus.ENROUTE,
+                otherDb.packetDao().getPacketByPersistedId(0, savedId.uuid)?.data?.status,
+                "$label: another storage's row must survive",
+            )
+        } finally {
+            barrier.releaseGate()
+            withContext(Dispatchers.Default) { withTimeoutOrNull(5_000L) { statusUpdate?.join() } }
+            if (dbProvider.currentDb.value !== initial) dbProvider.switchTo(initial)
+            oldHandle?.close()
+            replacementHandle?.close()
+            otherHandle?.close()
+            FileSystem.SYSTEM.deleteRecursively(dir)
+        }
+    }
+
+    /**
+     * Pauses a registered status write before its transaction, settles a replacement attempt that reuses the same row
+     * and packet ID to a terminal failure, then releases the stale write. The stale write must not overwrite the
+     * replacement's status, while a fresh late ACK written after it still applies and preserves unrelated columns.
+     */
+    private suspend fun assertStaleCaptureBlockedAfterCompletedReplacement(
+        scope: CoroutineScope,
+        label: String,
+        barrier: StatusBarrierGate,
+        statusWrite: suspend (MeshtasticDatabase, PersistedPacketId, DataPacket) -> Unit,
+    ) {
+        val contact = "0^all"
+        val initial = dbProvider.currentDb.value
+        val dir = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "packetQueueCompletedReplacement-${Uuid.random()}"
+        FileSystem.SYSTEM.createDirectories(dir)
+        val file = dir / "a.db"
+        var oldHandle: MeshtasticDatabase? = null
+        var replacementHandle: MeshtasticDatabase? = null
+        var statusUpdate: Deferred<Unit>? = null
+        try {
+            val oldDb = openFileBackedDatabase(file, barrier).also { oldHandle = it }
+            dbProvider.switchTo(oldDb)
+            val saved = repository.saveQueuedPacket(0, contact, queuedPacket(1, "stale capture"), 1L)
+            val first = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(saved.id, saved.ownerToken))
+            val row = assertNotNull(oldDb.packetDao().getPacketByPersistedId(0, saved.id.uuid))
+            barrier.arm()
+            statusUpdate = scope.async(Dispatchers.IO) { statusWrite(oldDb, saved.id, row.data) }
+            assertTrue(barrier.reached.await(5, TimeUnit.SECONDS), "$label: status write must reach its barrier")
+
+            val replacementDb = openFileBackedDatabase(file).also { replacementHandle = it }
+            assertEquals(oldDb.storageIdentity, replacementDb.storageIdentity)
+            dbProvider.switchTo(replacementDb)
+            val requeued =
+                assertNotNull(repository.resendMessage(saved.id.uuid, packetId = 1, source = replacementDb.source))
+            val replacement =
+                assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(requeued.id, requeued.ownerToken))
+            assertNotEquals(first.attemptToken, replacement.attemptToken)
+            assertEquals(
+                QueuedSettlementOutcome.Applied,
+                repository.markQueuedPacketFailed(replacement),
+                "$label: replacement attempt must settle to ERROR before the stale write resumes",
+            )
+            assertEquals(
+                MessageStatus.ERROR,
+                oldDb.packetDao().getPacketByPersistedId(0, saved.id.uuid)?.data?.status,
+            )
+
+            dbProvider.switchTo(oldDb)
+            barrier.releaseGate()
+            withContext(Dispatchers.Default) { withTimeout(5_000L) { statusUpdate.await() } }
+
+            val settled = assertNotNull(oldDb.packetDao().getPacketByPersistedId(0, saved.id.uuid))
+            assertEquals(
+                MessageStatus.ERROR,
+                settled.data.status,
+                "$label: a stale registered capture must not overwrite the completed replacement's status",
+            )
+            assertNull(
+                repository.getActiveAttemptToken(saved.id),
+                "$label: the completed replacement has no live claim",
+            )
+
+            repository.setMessageTranslation(saved.id.uuid, "translated", oldDb.source)
+            repository.update(settled.data.copy(status = MessageStatus.DELIVERED), routingError = 5)
+            val late = assertNotNull(oldDb.packetDao().getPacketByPersistedId(0, saved.id.uuid))
+            assertEquals(MessageStatus.DELIVERED, late.data.status, "$label: a fresh late ACK still applies")
+            assertEquals(5, late.routingError)
+            assertEquals("translated", late.translatedText, "$label: unrelated row columns survive the status write")
+        } finally {
+            barrier.releaseGate()
+            withContext(Dispatchers.Default) { withTimeoutOrNull(5_000L) { statusUpdate?.join() } }
+            if (dbProvider.currentDb.value !== initial) dbProvider.switchTo(initial)
+            oldHandle?.close()
+            replacementHandle?.close()
+            FileSystem.SYSTEM.deleteRecursively(dir)
+        }
+    }
+
+    /**
+     * Pauses a status write before its transaction, then moves the provider to another handle on the same backing file
+     * before releasing it. The fenced write is rejected for the superseded handle, leaving the row and claim intact.
+     */
+    private suspend fun assertSupersededHandleFenced(
+        scope: CoroutineScope,
+        label: String,
+        barrier: StatusBarrierGate,
+        statusWrite: suspend (MeshtasticDatabase, PersistedPacketId, DataPacket) -> Unit,
+    ) {
+        val contact = "0^all"
+        val initial = dbProvider.currentDb.value
+        val dir = FileSystem.SYSTEM_TEMPORARY_DIRECTORY / "packetQueueFencedHandle-${Uuid.random()}"
+        FileSystem.SYSTEM.createDirectories(dir)
+        val file = dir / "a.db"
+        var oldHandle: MeshtasticDatabase? = null
+        var replacementHandle: MeshtasticDatabase? = null
+        var statusUpdate: Deferred<Unit>? = null
+        try {
+            val oldDb = openFileBackedDatabase(file, barrier).also { oldHandle = it }
+            dbProvider.switchTo(oldDb)
+            val saved = repository.saveQueuedPacket(0, contact, queuedPacket(1, "fenced handle"), 1L)
+            val claim = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(saved.id, saved.ownerToken))
+            val row = assertNotNull(oldDb.packetDao().getPacketByPersistedId(0, saved.id.uuid))
+            barrier.arm()
+            statusUpdate = scope.async(Dispatchers.IO) { statusWrite(oldDb, saved.id, row.data) }
+            assertTrue(barrier.reached.await(5, TimeUnit.SECONDS), "$label: status write must reach its barrier")
+
+            val replacementDb = openFileBackedDatabase(file).also { replacementHandle = it }
+            assertEquals(oldDb.storageIdentity, replacementDb.storageIdentity)
+            dbProvider.switchTo(replacementDb)
+            barrier.releaseGate()
+            withContext(Dispatchers.Default) { withTimeout(5_000L) { statusUpdate.await() } }
+
+            assertEquals(
+                MessageStatus.ENROUTE,
+                oldDb.packetDao().getPacketByPersistedId(0, saved.id.uuid)?.data?.status,
+                "$label: a superseded database handle must not write",
+            )
+            assertEquals(
+                claim.attemptToken,
+                repository.getActiveAttemptToken(saved.id),
+                "$label: a rejected write must retire no claim",
+            )
+        } finally {
+            barrier.releaseGate()
+            withContext(Dispatchers.Default) { withTimeoutOrNull(5_000L) { statusUpdate?.join() } }
+            if (dbProvider.currentDb.value !== initial) dbProvider.switchTo(initial)
+            oldHandle?.close()
+            replacementHandle?.close()
+            FileSystem.SYSTEM.deleteRecursively(dir)
+        }
+    }
 
     private fun testNode(id: String?): Node =
         Node(num = 0, user = User.Builder().also { wb -> wb.id = id.orEmpty() }.build())

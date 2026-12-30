@@ -750,34 +750,13 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
 
     override suspend fun updateMessageStatus(d: DataPacket, m: MessageStatus) {
         withContext(dispatchers.io) {
-            dbManager.withDb { database ->
-                val dao = database.packetDao()
-                val rows =
-                    dao.findPacketsWithId(d.id).filter {
-                        it.data.id == d.id && it.data.from == d.from && it.data.to == d.to
-                    }
-                dao.updateMessageStatus(d, m)
-                val owner = database.queuedOwner
-                rows.forEach { row ->
-                    queuedOwnership.retireAttemptOwnership(
-                        database,
-                        PersistedPacketId(row.myNodeNum, row.uuid),
-                        row.data.id,
-                        owner,
-                    )
-                }
-            }
+            dbManager.withDb { database -> queuedSettlement.updateMessageStatusByKey(database, d, m) }
         }
     }
 
     override suspend fun updateMessageStatus(id: PersistedPacketId, status: MessageStatus) {
         withContext(dispatchers.io) {
-            dbManager.withDb { database ->
-                val dao = database.packetDao()
-                val previousPacketId = dao.getPacketByPersistedId(id.myNodeNum, id.uuid)?.data?.id ?: return@withDb
-                dao.updateMessageStatusByPersistedId(id.myNodeNum, id.uuid, status)
-                queuedOwnership.retireAttemptOwnership(database, id, previousPacketId, database.queuedOwner)
-            }
+            dbManager.withDb { database -> queuedSettlement.updateMessageStatusByPersistedId(database, id, status) }
         }
     }
 
@@ -938,23 +917,7 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
     }
 
     override suspend fun update(packet: DataPacket, routingError: Int): Unit = withContext(dispatchers.io) {
-        dbManager.withDb { database ->
-            val dao = database.packetDao()
-            val rows =
-                dao.findPacketsWithId(packet.id).filter {
-                    it.data.id == packet.id && it.data.from == packet.from && it.data.to == packet.to
-                }
-            dao.updatePacketByKey(packet, routingError)
-            val owner = database.queuedOwner
-            rows.forEach { row ->
-                queuedOwnership.retireAttemptOwnership(
-                    database,
-                    PersistedPacketId(row.myNodeNum, row.uuid),
-                    row.data.id,
-                    owner,
-                )
-            }
-        }
+        dbManager.withDb { database -> queuedSettlement.updatePacketByKey(database, packet, routingError) }
     }
 
     override suspend fun insertReaction(reaction: Reaction, myNodeNum: Int) {
