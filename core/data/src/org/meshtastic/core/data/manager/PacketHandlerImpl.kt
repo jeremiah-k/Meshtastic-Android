@@ -307,6 +307,9 @@ class PacketHandlerImpl(
                 attempt = resolved
                 if (!isGateCurrent(gate, admittedSource)) return SendAdmission.Refused
                 if (claimed && (resolved == null || !resolved.hasTimeoutIdentity)) return SendAdmission.Refused
+                // A settled or superseded claim cannot submit: its capture must still name the row's active claim,
+                // or a replacement send would transmit beside this resumption of the old attempt.
+                if (claimed && !isAttemptCurrent(gate, resolved)) return SendAdmission.Refused
                 currentCoroutineContext().ensureActive()
             } else if (!isGateCurrent(gate, admittedSource)) {
                 return SendAdmission.Refused
@@ -371,6 +374,14 @@ class PacketHandlerImpl(
             target = PersistedStatusTarget.DataPacket(match.id),
             attemptToken = match.attemptToken,
         )
+    }
+
+    // Only the attempt that still owns the row passes the submission boundary: a capture taken before a suspension
+    // is re-observed here, so a timeout or replacement claim that landed while it resolved refuses instead of
+    // transmitting an old packet beside its replacement.
+    private suspend fun isAttemptCurrent(gate: AdmissionGate, attempt: AttemptCapture?): Boolean {
+        val target = attempt?.target ?: return false
+        return activeAttemptToken(target.id, gate.database) == attempt.attemptToken
     }
 
     private fun isResolutionCurrent(gate: AdmissionGate): Boolean =

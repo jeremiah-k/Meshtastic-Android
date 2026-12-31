@@ -340,6 +340,51 @@ class PacketHandlerImplTest {
     }
 
     @Test
+    fun `a superseded claim cannot submit after its own settlement`() = runTest {
+        val fake = FakePacketRepository()
+        val scripted = ScriptedPacketRepository(fake)
+        val fixture = fixture(repository = fake, handlerRepository = scripted)
+        val claimA = claimedRow(fixture, 972)
+        val captured = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var firstTokenRead = true
+        scripted.attemptToken = { id ->
+            if (firstTokenRead) {
+                firstTokenRead = false
+                val staleToken = fake.getActiveAttemptToken(id)
+                captured.complete(Unit)
+                release.await()
+                staleToken
+            } else {
+                fake.getActiveAttemptToken(id)
+            }
+        }
+        val sendA = async {
+            assertFailsWith<RadioRequestRejectedException> { fixture.handler.sendData(claimA.packet, claimA.source) }
+        }
+        runCurrent()
+        assertTrue(captured.isCompleted)
+        assertTrue(fixture.sendPacedIds.isEmpty())
+
+        // Claim A settles and a replacement claim takes the row while A's token lookup is still in flight.
+        assertEquals(
+            QueuedSettlementOutcome.Applied,
+            fixture.repository.rollbackEnroutePacket(claimA, refusedBeforeSend = true),
+        )
+        val claimB =
+            assertIs<QueuedClaim.Claimed>(fixture.repository.claimQueuedPacket(claimA.id, claimA.owner.opaqueToken()))
+        assertNotEquals(claimA.attemptToken, claimB.attemptToken)
+
+        release.complete(Unit)
+        val failure = assertIs<RadioRequestRejectedException>(sendA.await())
+        assertFalse(failure.permanent)
+        assertTrue(fixture.sendPacedIds.isEmpty())
+        assertTrue(fixture.sentTextIds().isEmpty())
+        assertEquals(MessageStatus.ENROUTE, fixture.repository.getPacketByPersistedId(claimB.id)?.status)
+        fixture.shutdown()
+    }
+
+    @Test
     fun `a delayed ambiguous capture keeps a replacement attempt deadline for the same row`() = runTest {
         val fake = FakePacketRepository()
         val scripted = ScriptedPacketRepository(fake)
