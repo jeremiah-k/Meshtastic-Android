@@ -294,7 +294,7 @@ internal class QueuedSendSettlement(
             database.packetDao().getPacketByPersistedId(id.myNodeNum, id.uuid)?.takeUnless {
                 ContactKey(it.contact_key).isRetired
             }
-        ownership.settledClaim(database, owner, row, ownership.snapshot().rowOwner(id)) {
+        ownership.settledClaim(database, owner, row, ownership.rowOwner(id)) {
             when (val result = database.fencedWrite { dao -> dao.claimQueuedPacket(id.myNodeNum, id.uuid) }) {
                 FencedResult.Superseded -> null
                 is FencedResult.Applied -> result.value
@@ -333,7 +333,7 @@ internal class QueuedSendSettlement(
         if (row != null && rowId != null && pending != null) {
             return@withDatabaseLock claimPendingRecovery(database, owner, rowId, pending, legacyPacketId = packetId)
         }
-        ownership.settledClaim(database, owner, row, ownership.snapshot().meshOwner(packetId)) {
+        ownership.settledClaim(database, owner, row, ownership.meshOwner(packetId)) {
             when (val result = database.fencedWrite { dao -> dao.claimQueuedPacketByPacketIdIfUnique(packetId) }) {
                 FencedResult.Superseded -> null
                 is FencedResult.Applied -> result.value

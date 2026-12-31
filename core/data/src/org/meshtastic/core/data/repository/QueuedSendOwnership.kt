@@ -285,15 +285,14 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
             }
     }
 
-    /** A consistent read of the registry's recorded owners and pending obligations. */
-    fun snapshot(): QueuedSendOwnershipSnapshot = synchronized(stateLock) {
-        prunedStateLocked().let { state ->
-            QueuedSendOwnershipSnapshot(
-                packetOwners = state.packetOwners.mapValues { (_, binding) -> binding.owner },
-                meshPacketOwners = state.meshPacketOwners.mapValues { (_, binding) -> binding.owner },
-                pendingRecoveryKeys = state.pendingRecoveries.keys.filter { state.matchesActive(it) }.toSet(),
-            )
-        }
+    /** The storage owner [id]'s queued-send dispatch was recorded under, or null before its registration. */
+    fun rowOwner(id: PersistedPacketId): DatabaseOwner? = synchronized(stateLock) {
+        prunedStateLocked().packetOwners[id]?.owner
+    }
+
+    /** The storage owner a legacy [packetId] dispatch was recorded under, or null before its registration. */
+    fun meshOwner(packetId: Int): DatabaseOwner? = synchronized(stateLock) {
+        prunedStateLocked().meshPacketOwners[packetId]?.owner
     }
 
     /** A pending settlement for [id] owned by [owner], or null when none is active. */
