@@ -17,6 +17,7 @@
 package org.meshtastic.core.database
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -37,6 +38,14 @@ import kotlinx.coroutines.flow.StateFlow
 interface DatabaseProvider {
     /** Reactive stream of the currently active database instance. */
     val currentDb: StateFlow<MeshtasticDatabase>
+
+    /**
+     * Monotonic revision incremented after every new [currentDb] value is published. A waiter that observes this signal
+     * detects a publication even when a later publication replaces the value before it resumes. Providers whose active
+     * database never changes keep the fixed default.
+     */
+    val currentDbRevision: StateFlow<Long>
+        get() = fixedCurrentDbRevision
 
     /**
      * Re-latches [query] whenever the active database changes. Production also recovers a wedged Room pool. [name]
@@ -62,6 +71,8 @@ interface DatabaseProvider {
      */
     suspend fun withEachOtherDb(block: suspend (MeshtasticDatabase) -> Unit): Boolean = true
 }
+
+private val fixedCurrentDbRevision = MutableStateFlow(0L)
 
 /**
  * Capability of a [DatabaseProvider] whose backing storage incarnations can be retired in-process: deleted, moved aside

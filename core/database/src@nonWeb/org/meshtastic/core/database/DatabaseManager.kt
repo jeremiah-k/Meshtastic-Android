@@ -406,6 +406,17 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
     override val currentDb: StateFlow<MeshtasticDatabase>
         get() = _currentDb
 
+    private val _currentDbRevision = MutableStateFlow(0L)
+    override val currentDbRevision: StateFlow<Long> = _currentDbRevision
+
+    /** Publishes [database] and advances the publication revision only when the active value actually changes. */
+    private fun publishCurrentDb(database: MeshtasticDatabase) {
+        if (_currentDb.value !== database) {
+            _currentDb.value = database
+            _currentDbRevision.update { it + 1 }
+        }
+    }
+
     /**
      * Re-latches long-lived DAO flows on database switches and recovers the active Room pool when a latch stalls
      * ([DbFlowStalledException]). A failed query is never replayed on the same pool; publishing the replacement causes
@@ -971,7 +982,7 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
                 // the new value is emitted. Closing the old pool first would race with those
                 // collectors, causing "Connection pool is closed" crashes.
                 writerTrackerMutex.withLock {
-                    _currentDb.value = db
+                    publishCurrentDb(db)
                     currentDbName = dbName
                     completeReadySwitchLocked(switchGeneration, address)
                     readyFinished = true
@@ -1134,7 +1145,7 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
                                         false
                                     } else {
                                         writerGate = null
-                                        _currentDb.value = canonicalDb
+                                        publishCurrentDb(canonicalDb)
                                         currentDbName = canonicalName
                                         true
                                     }
@@ -1465,7 +1476,7 @@ open class DatabaseManager(private val datastore: DatabaseDataStore, private val
             if (expectedDbName == DatabaseConstants.DEFAULT_DB_NAME) {
                 synchronized(initializationLock) { initializedDefaultDb = reopened }
             }
-            _currentDb.value = reopened
+            publishCurrentDb(reopened)
             recordRecovery(origin)
             if (detachedDatabases.none { it.database === expectedDb }) {
                 detachedDatabases.add(NamedDatabase(expectedDbName, expectedDb))

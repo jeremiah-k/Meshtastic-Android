@@ -509,8 +509,10 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
      * survives a conflated switch rollback. A terminal failure belonging to a database that is no longer current is
      * ignored rather than failing the new database. A current database's recoverable failure reports one failure and
      * retries observation of the same database after a short bounded delay for a limited number of attempts; a failure
-     * that stays current after the retry budget or a non-recoverable failure waits for a new database publication
-     * before observing again, so the failed database is not retried indefinitely.
+     * that stays current after the retry budget or a non-recoverable failure waits for a database publication after
+     * that observation started before observing again, so the failed database is not retried indefinitely. Every
+     * publication advances the provider's monotonic revision, so a rapid switch away and back still re-observes the
+     * current database even when the intermediate database was conflated before this observer resumed.
      */
     @Suppress("TooGenericExceptionCaught")
     private suspend fun observePagedSettings(contactKey: String, settings: PagedSettingsHub) {
@@ -518,9 +520,13 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         var retryAttempts = 0
         while (true) {
             var observedDatabase: MeshtasticDatabase? = null
+            var observationRevision = dbManager.currentDbRevision.value
             try {
                 dbManager
                     .observeCurrentDb("PacketRepository.filteredPagedMessages") { db ->
+                        // Bind the publication revision before starting this database's settings read so a
+                        // publication that lands while the read unwinds still ends a terminal failure wait.
+                        observationRevision = dbManager.currentDbRevision.value
                         observedDatabase = db
                         observeSettingsOnDatabase(db, contactKey, settings)
                     }
@@ -566,9 +572,12 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
                         settings.clearFailure(failedDatabase)
                     }
                 } else {
-                    // After the retry budget or for a non-recoverable failure, wait for a different database
-                    // publication before observing again so the failed database is not retried here.
-                    dbManager.currentDb.first { database -> database !== failedDatabase }
+                    // After the retry budget or for a non-recoverable failure, wait for a database publication after
+                    // this observation started before observing again so the failed database is not retried here.
+                    // The monotonic revision preserves a switch away and back that currentDb's conflated value would
+                    // hide and treats a publication that already landed during the failing read as a reason to
+                    // reobserve immediately.
+                    dbManager.currentDbRevision.first { revision -> revision > observationRevision }
                     retryDatabase = null
                     retryAttempts = 0
                     settings.clearFailure(failedDatabase)

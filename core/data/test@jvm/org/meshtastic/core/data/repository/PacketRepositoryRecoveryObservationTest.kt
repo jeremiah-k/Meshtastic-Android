@@ -21,6 +21,7 @@ import androidx.paging.PagingDataEvent
 import androidx.paging.PagingDataPresenter
 import androidx.paging.cachedIn
 import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -37,7 +38,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -397,6 +400,143 @@ class PacketRepositoryRecoveryObservationTest {
         }
 
     @Test
+    fun `an exhausted settings wait reobserves a database after a conflated A to B to A publication`() =
+        runTest(testDispatcher) {
+            val addrAName = buildDbName("addrA")
+            val addrBName = buildDbName("addrB")
+            val manager = newManager { name, db ->
+                when (name) {
+                    addrAName -> seedDatabase(db, filteringDisabled = false, messages = listOf("a old" to false))
+                    addrBName -> seedDatabase(db, filteringDisabled = false, messages = listOf("b normal" to false))
+                }
+            }
+            manager.switchActiveDatabase("addrA")
+            val dbA = manager.currentDb.value
+            var failA = true
+            val failingProvider =
+                FailingSettingsProvider(manager) { database, _ ->
+                    if (failA && database === dbA) IOException("persistent settings query failure") else null
+                }
+            val provider = HeldPublicationProvider(failingProvider)
+            val repository = PacketRepositoryImpl(provider, dispatchers)
+            val cachingJob = Job()
+            val cachingScope = CoroutineScope(testDispatcher + cachingJob)
+            val presenter = RecordingPresenter()
+            var collector: Job? = null
+            try {
+                collector = launchPagedCollector(repository, cachingScope, presenter)
+                runCurrent()
+                assertEquals(1, failingProvider.queryAttempts.value)
+
+                repeat(SETTINGS_RETRY_ATTEMPTS) {
+                    testDispatcher.scheduler.advanceTimeBy(SETTINGS_RETRY_DELAY_MS)
+                    runCurrent()
+                }
+                assertEquals(1 + SETTINGS_RETRY_ATTEMPTS, failingProvider.queryAttempts.value)
+                assertEquals(1 + SETTINGS_RETRY_ATTEMPTS, failingProvider.attemptsFor(dbA))
+
+                testDispatcher.scheduler.advanceTimeBy(SETTINGS_RETRY_DELAY_MS * 10)
+                runCurrent()
+                assertEquals(
+                    1 + SETTINGS_RETRY_ATTEMPTS,
+                    failingProvider.queryAttempts.value,
+                    "an exhausted failure stays quiet without a database publication",
+                )
+
+                runBlocking {
+                    dbA.packetDao()
+                        .upsertContactSettings(
+                            listOf(ContactSettings(contact_key = CONTACT, filteringDisabled = true)),
+                        )
+                    dbA.packetDao()
+                        .insert(
+                            RoomPacket(
+                                uuid = 0L,
+                                myNodeNum = 0,
+                                port_num = PortNum.TEXT_MESSAGE_APP.value,
+                                contact_key = CONTACT,
+                                received_time = 10L,
+                                read = true,
+                                data = textPacket(10, "a fresh filtered"),
+                                packetId = 10,
+                                filtered = true,
+                                messageText = "a fresh filtered",
+                            ),
+                        )
+                }
+                failA = false
+                manager.switchActiveDatabase("addrB")
+                manager.switchActiveDatabase("addrA")
+
+                provider.releaseConflatedPublication()
+                runCurrent()
+                assertEquals(
+                    1 + SETTINGS_RETRY_ATTEMPTS + 1,
+                    failingProvider.attemptsFor(dbA),
+                    "the fast flip back to A starts a fresh settings observation",
+                )
+                presenter.awaitPresentedContent(listOf("a fresh filtered", "a old"))
+            } finally {
+                collector?.cancelAndJoin()
+                cachingJob.cancelAndJoin()
+                manager.close()
+            }
+        }
+
+    @Test
+    fun `a terminal settings failure during a conflated publication recovers the current database immediately`() =
+        runTest(testDispatcher) {
+            val addrAName = buildDbName("addrA")
+            val addrBName = buildDbName("addrB")
+            val manager = newManager { name, db ->
+                when (name) {
+                    addrAName ->
+                        seedDatabase(
+                            db,
+                            filteringDisabled = false,
+                            messages = listOf("a normal" to false, "a filtered" to true),
+                        )
+
+                    addrBName -> seedDatabase(db, filteringDisabled = false, messages = listOf("b normal" to false))
+                }
+            }
+            manager.switchActiveDatabase("addrA")
+            val dbA = manager.currentDb.value
+            val provider = ConflatedSettingsFailureProvider(manager)
+            val repository = PacketRepositoryImpl(provider, dispatchers)
+            val cachingJob = Job()
+            val cachingScope = CoroutineScope(testDispatcher + cachingJob)
+            val presenter = RecordingPresenter()
+            var collector: Job? = null
+            try {
+                collector = launchPagedCollector(repository, cachingScope, presenter)
+                runCurrent()
+                presenter.awaitPresentedContent(listOf("a normal"))
+
+                // Change A's stored filter while its first settings read is parked after serving its value.
+                // The recovered page can only show the filtered row after A is observed again.
+                runBlocking {
+                    dbA.packetDao()
+                        .upsertContactSettings(
+                            listOf(ContactSettings(contact_key = CONTACT, filteringDisabled = true)),
+                        )
+                }
+                manager.switchActiveDatabase("addrB")
+                manager.switchActiveDatabase("addrA")
+                provider.releaseConflatedPublication()
+                provider.failRead()
+                runCurrent()
+
+                presenter.awaitPresentedContent(listOf("a filtered", "a normal"))
+                assertEquals(2, provider.queryAttempts.value)
+            } finally {
+                collector?.cancelAndJoin()
+                cachingJob?.cancelAndJoin()
+                manager.close()
+            }
+        }
+
+    @Test
     fun `a database switch during the retry delay cancels the replaced database retry`() = runTest(testDispatcher) {
         val addrAName = buildDbName("addrA")
         val addrBName = buildDbName("addrB")
@@ -512,6 +652,69 @@ class PacketRepositoryRecoveryObservationTest {
             val items = snapshot().items
             _snapshots.value = items
             presentations.emit(items)
+        }
+    }
+
+    /**
+     * Mirrors a conflated publication while a settings read is parked after its first value: the wrapper withholds the
+     * intermediate B from both currentDb and observeCurrentDb, and [releaseConflatedPublication] advances only the
+     * revision for the same final A. The parked read then fails terminally through [failRead], and a later observation
+     * reads the database normally.
+     */
+    private class ConflatedSettingsFailureProvider(private val manager: TestDatabases) : DatabaseProvider by manager {
+        private val publishedDb = MutableStateFlow(manager.currentDb.value)
+        private val publishedRevision = MutableStateFlow(manager.currentDbRevision.value)
+        private val failGate = CompletableDeferred<Unit>()
+        private var failNextRead = true
+        val queryAttempts = atomic(0)
+
+        override val currentDb: StateFlow<MeshtasticDatabase> = publishedDb
+        override val currentDbRevision: StateFlow<Long> = publishedRevision
+
+        fun releaseConflatedPublication() {
+            publishedDb.value = manager.currentDb.value
+            publishedRevision.value = manager.currentDbRevision.value
+        }
+
+        fun failRead() {
+            failGate.complete(Unit)
+        }
+
+        override fun <T> observeCurrentDb(name: String?, query: (MeshtasticDatabase) -> Flow<T>): Flow<T> =
+            publishedDb.flatMapLatest { database ->
+                flow {
+                    queryAttempts.incrementAndGet()
+                    if (failNextRead) {
+                        failNextRead = false
+                        emitAll(
+                            query(database).transform { value ->
+                                emit(value)
+                                failGate.await()
+                                throw IllegalStateException(
+                                    "the settings read failed during the conflated publication",
+                                )
+                            },
+                        )
+                    } else {
+                        emitAll(query(database))
+                    }
+                }
+            }
+    }
+
+    /**
+     * Mirrors a collector suspended while A to B to A happens: the wrapper never publishes the intermediate B, and at
+     * [releaseConflatedPublication] only the advanced revision reveals that the final A was republished.
+     */
+    private class HeldPublicationProvider(private val inner: DatabaseProvider) : DatabaseProvider by inner {
+        private val publishedDb = MutableStateFlow(inner.currentDb.value)
+        private val publishedRevision = MutableStateFlow(inner.currentDbRevision.value)
+        override val currentDb: StateFlow<MeshtasticDatabase> = publishedDb
+        override val currentDbRevision: StateFlow<Long> = publishedRevision
+
+        fun releaseConflatedPublication() {
+            publishedDb.value = inner.currentDb.value
+            publishedRevision.value = inner.currentDbRevision.value
         }
     }
 
