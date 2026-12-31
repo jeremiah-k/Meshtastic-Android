@@ -671,6 +671,13 @@ class PacketHandlerImpl(
         return remaining.milliseconds.coerceAtLeast(REARM_GRACE)
     }
 
+    // A tokenless timeout identifies its targets only by their row and packet ID, so it must not reach a storage
+    // that was published after it was armed: a colliding unclaimed ENROUTE row in the replacement storage would be
+    // failed by another storage's timer. Pool reopens over the same stored database share the storage identity and
+    // keep writing.
+    private fun currentDbHasArmedStorage(database: MeshtasticDatabase): Boolean =
+        databaseProvider.currentDb.value.storageIdentity == database.storageIdentity
+
     /**
      * A send whose routing ACK/NAK never reaches the app (typically because it was disconnected when the radio's
      * response arrived) would stay ENROUTE — "Sending…" — forever. Stamp it as a retryable timeout instead; a late ACK
@@ -678,7 +685,12 @@ class PacketHandlerImpl(
      *
      * Timers survive disconnects. One fires while [session] is still active or [database], the one selected when it was
      * armed, is still selected; reconnecting re-arms the selected database's rows. A retry keeps the row but sends
-     * under a new packet ID, so the timer writes only while the row still carries [packetId].
+     * under a new packet ID, so the timer writes only while the row still carries [packetId]. A tokenless timer can
+     * only be told apart from its targets by the storage it was armed under, so it writes only while the published
+     * database still shares [database]'s storage identity: a pool reopen over the same stored database (wedge recovery,
+     * association merge) keeps the write alive, while a replacement or restored storage never receives another
+     * storage's timeout. A tokenized timer is already owner-fenced by the settlement's attempt validation, so it keeps
+     * writing across storages and the settlement rejects a foreign token.
      */
     private suspend fun scheduleSendAckTimeout(
         session: RadioSessionContext,
@@ -707,8 +719,12 @@ class PacketHandlerImpl(
                 scope.handledLaunch(start = CoroutineStart.LAZY) {
                     try {
                         delay(delayFor)
-                        // Any settlement that lands before the conditional transaction wins.
-                        if (mayWrite(session, database)) {
+                        // Any settlement that lands before the conditional transaction wins. A tokenless write is
+                        // fenced to the armed storage, because the settlement has no token to reject a foreign
+                        // storage's colliding unclaimed row with.
+                        if (
+                            mayWrite(session, database) && (attemptToken != null || currentDbHasArmedStorage(database))
+                        ) {
                             when (target) {
                                 is PersistedStatusTarget.DataPacket ->
                                     packetRepository.value.timeOutEnroutePacket(

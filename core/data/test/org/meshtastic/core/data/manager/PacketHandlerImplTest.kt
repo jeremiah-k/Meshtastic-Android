@@ -611,18 +611,39 @@ class PacketHandlerImplTest {
     }
 
     @Test
-    fun `a timeout still writes when the database instance is republished while the session is active`() = runTest {
-        // Regression: a database-only fence drops this write on association merge or wedge reopen; main wrote it.
+    fun `a timeout still writes when its storage reopens as a new pool while the session is active`() = runTest {
+        // Regression: a database-instance fence drops this write on association merge or wedge reopen; a storage
+        // identity fence keeps it, because a reopened pool over the same storage is the same backing storage.
         val fixture = fixture()
         fixture.seedRow(721)
         assertTrue(fixture.handler.sendToRadio(packet(721)))
         runCurrent()
         fixture.queueStatus(721, result = 0)
         runCurrent()
-        fixture.databases.switchToNewDatabase()
+        val opened = fixture.databases.currentDb.value
+        val reopened = getInMemoryDatabaseBuilder().build().also { it.storageIdentity = opened.storageIdentity }
+        fixture.databases.switchTo(reopened)
         advanceTimeBy(PacketHandlerImpl.SEND_ACK_TIMEOUT)
         runCurrent()
         assertTrue(fixture.timedOut(fixture.persistedId(721), Routing.Error.TIMEOUT.value))
+        reopened.close()
+        fixture.shutdown()
+    }
+
+    @Test
+    fun `a tokenless timeout does not write into a replacement storage while the session stays active`() = runTest {
+        // Regression: storage-specific timer keys keep the earlier storage's timer armed after a switch; a tokenless
+        // write through the provider would fail the replacement storage's colliding unclaimed ENROUTE row.
+        val fixture = fixture()
+        fixture.seedRow(731)
+        assertTrue(fixture.handler.sendToRadio(packet(731)))
+        runCurrent()
+        fixture.queueStatus(731, result = 0)
+        runCurrent()
+        fixture.databases.switchToNewDatabase()
+        advanceTimeBy(PacketHandlerImpl.SEND_ACK_TIMEOUT)
+        runCurrent()
+        assertFalse(fixture.timedOut(fixture.persistedId(731), Routing.Error.TIMEOUT.value))
         fixture.shutdown()
     }
 
