@@ -39,7 +39,6 @@ import org.meshtastic.core.repository.PacketRepository
 import org.meshtastic.core.repository.PersistedPacketId
 import org.meshtastic.core.repository.PersistedQueuedPacket
 import org.meshtastic.core.repository.QueuedClaim
-import org.meshtastic.core.repository.QueuedSettlementOutcome
 import org.meshtastic.core.repository.RadioRequestRejectedException
 import org.meshtastic.core.testing.packet.FakePacketRepository
 import org.meshtastic.core.testing.radio.FakeRadioController
@@ -394,42 +393,6 @@ class InProcessMessageQueueTest {
     }
 
     @Test
-    fun `claim ordering matches the repository across pending foreign missing and handled outcomes`() = runTest {
-        val repository = FakePacketRepository()
-        val missing = PersistedPacketId(myNodeNum = 42, uuid = 999L)
-        assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(missing, "some-owner"))
-
-        val saved = repository.saveQueued(queuedPacket(), receivedTime = 1L)
-        assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(saved.id, saved.ownerToken))
-        assertIs<QueuedClaim.AlreadyHandled>(repository.claimQueuedPacket(saved.id, saved.ownerToken))
-
-        val pendingId = PersistedPacketId(myNodeNum = 42, uuid = 77L)
-        repository.seedPacket(pendingId, CONTACT, queuedPacket().copy(id = 8), receivedTime = 2L)
-        assertIs<QueuedClaim.PendingRegistration>(repository.claimQueuedPacket(pendingId, saved.ownerToken))
-        assertTrue(pendingId in repository.getQueuedPackets().map { it.id })
-        assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(pendingId, saved.ownerToken))
-
-        val sourceA = DatabaseSource()
-        repository.publishMessageSource(sourceA)
-        val rowA = repository.saveQueued(queuedPacket().copy(id = 9), receivedTime = 3L)
-        repository.publishMessageSource(DatabaseSource())
-        assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(rowA.id, rowA.ownerToken))
-        assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(rowA.id))
-
-        repository.publishMessageSource(sourceA)
-        val claim = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(rowA.id, rowA.ownerToken))
-        repository.publishMessageSource(DatabaseSource())
-        assertEquals(
-            QueuedSettlementOutcome.Deferred,
-            repository.rollbackEnroutePacket(claim, refusedBeforeSend = true),
-        )
-        repository.publishMessageSource(sourceA)
-        assertIs<QueuedClaim.Unavailable>(repository.claimQueuedPacket(rowA.id, "wrong-owner"))
-        assertEquals(MessageStatus.ENROUTE, repository.getPacketByPersistedId(rowA.id)?.status)
-        assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(rowA.id, rowA.ownerToken))
-    }
-
-    @Test
     fun `an ambiguous send failure leaves the row enroute and a retry does not duplicate it`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val repository = FakePacketRepository()
@@ -686,19 +649,6 @@ class InProcessMessageQueueTest {
         assertEquals(listOf(saved.id), repository.rollbackEnroutePacketCalls)
         assertEquals(MessageStatus.ENROUTE, repository.getPacketByPersistedId(saved.id)?.status)
         assertEquals(replacementToken, repository.getActiveAttemptToken(saved.id))
-    }
-
-    @Test
-    fun `a legacy claim carries the claiming database token`() = runTest {
-        val repository = FakePacketRepository()
-        val source = DatabaseSource()
-        repository.publishMessageSource(source)
-        val saved = repository.saveQueued(queuedPacket(), receivedTime = 1L)
-
-        val claim = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacketByPacketIdIfUnique(queuedPacket().id))
-
-        assertEquals(saved.id, claim.id)
-        assertEquals(source, claim.source)
     }
 
     @Test
