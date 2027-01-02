@@ -1298,17 +1298,29 @@ class PacketHandlerImplTest {
 
     @Test
     fun `a status write still lands when the database is republished while the session is active`() = runTest {
-        // Regression: gating the status write on the selected database alone drops it after an in-session republish.
+        // Regression: gating the status write on the selected database alone drops it after an in-session republish;
+        // a reopened pool over the same backing storage is the same storage, so the retried write belongs there.
         val fixture = fixture()
-        val outgoing = packet(902)
-        assertTrue(fixture.handler.sendToRadio(outgoing))
-        runCurrent()
-        fixture.seedRow(902)
-        fixture.databases.switchToNewDatabase()
-        advanceTimeBy(PacketHandlerImpl.PERSISTED_STATUS_RETRY_DELAY)
-        runCurrent()
-        assertEquals(2, fixture.applied(outgoing, MessageStatus.ENROUTE))
-        fixture.shutdown()
+        val opened = fixture.databases.currentDb.value
+        val reopened = getInMemoryDatabaseBuilder().build().also { it.storageIdentity = opened.storageIdentity }
+        try {
+            val outgoing = packet(902)
+            assertTrue(fixture.handler.sendToRadio(outgoing))
+            runCurrent()
+            fixture.seedRow(902)
+            fixture.repository.publishMessageSource(reopened.source)
+            fixture.databases.switchTo(reopened)
+            advanceTimeBy(PacketHandlerImpl.PERSISTED_STATUS_RETRY_DELAY)
+            runCurrent()
+            assertEquals(2, fixture.applied(outgoing, MessageStatus.ENROUTE))
+            assertEquals(
+                MessageStatus.ENROUTE,
+                fixture.repository.getPacketByPersistedId(fixture.persistedId(902))?.status,
+            )
+        } finally {
+            fixture.shutdown()
+            if (fixture.databases.currentDb.value === opened) reopened.close() else opened.close()
+        }
     }
 
     @Test
