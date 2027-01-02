@@ -665,6 +665,38 @@ class NodeManagerImplTest {
     }
 
     @Test
+    fun `an SDK node add racing a pending favorite keeps the favorite`() = testScope.runTest {
+        val nodeNum = 1234
+        val source = DatabaseSource()
+        nodeRepository.setNodes(listOf(cacheableContact(nodeNum)))
+        nodeRepository.publishSource(source)
+        enableDbWrites()
+        admitSessionScope(liveSession)
+        var favoriteWritten = false
+        nodeManager.receivedUserReductionHook = {
+            nodeManager.receivedUserReductionHook = null
+            testScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                favoriteWritten = nodeManager.applySourceFavorite(nodeNum, true) { true }
+            }
+        }
+
+        nodeManager.applySessionNode(
+            sdkNode(num = nodeNum, favorite = false),
+            changed = null,
+            liveSession,
+        )
+        advanceUntilIdle()
+
+        assertTrue(favoriteWritten, "the racing favorite write must commit during the reduction")
+        assertFalse(nodeNum in nodeManager.pendingFavoriteNodeNums, "the reduction consumes the pending favorite")
+        val node = assertNotNull(nodeManager.nodeDBbyNodeNum[nodeNum])
+        assertTrue(node.isFavorite, "the SDK add must not apply its default false over the raced favorite")
+        assertTrue(nodeRepository.upserted.isNotEmpty(), "the SDK add must schedule a full-row persist")
+        assertTrue(nodeRepository.upserted.last().isFavorite, "the final upsert writes the stored favorite")
+        assertTrue(nodeRepository.nodeDBbyNum.value.getValue(nodeNum).isFavorite)
+    }
+
+    @Test
     fun `an SDK node add with firmware flags overrides a pending favorite`() = testScope.runTest {
         val nodeNum = 1234
         val source = DatabaseSource()
