@@ -1724,12 +1724,14 @@ class MessageViewModelTest {
 
             val childrenBeforeSend = target.viewModelScope.coroutineContext.job.children.toSet()
             var accepted = false
+            var committed = 0
             assertTrue(
                 target.sendMessage(
                     str = "sent in A",
                     contactKey = draftContact,
                     replyId = null,
                     owner = assertNotNull(target.currentDraftOwner()),
+                    onCommitted = { committed++ },
                     onAccepted = { accepted = true },
                 ),
             )
@@ -1774,6 +1776,7 @@ class MessageViewModelTest {
             assertTrue(clear.saveCommitted, "the committed transaction records its positive result")
             assertNull(clear.text, "the resolved transaction retires its draft clear")
             assertFalse(accepted, "an interrupted send never reports acceptance")
+            assertEquals(1, committed, "the committed transaction reports its commit once")
             awaitDraftState(
                 target,
                 "",
@@ -1887,8 +1890,17 @@ class MessageViewModelTest {
             testDispatcher.scheduler.runCurrent()
 
             val childrenBeforeSend = target.viewModelScope.coroutineContext.job.children.toSet()
+            var accepted = false
+            var committed = 0
             assertTrue(
-                target.sendMessage("kept draft", draftContact, null, assertNotNull(target.currentDraftOwner())),
+                target.sendMessage(
+                    str = "kept draft",
+                    contactKey = draftContact,
+                    replyId = null,
+                    owner = assertNotNull(target.currentDraftOwner()),
+                    onCommitted = { committed++ },
+                    onAccepted = { accepted = true },
+                ),
             )
             testDispatcher.scheduler.runCurrent()
             assertTrue(admitted.isCompleted, "the detached save entered its admitted transaction")
@@ -1914,6 +1926,8 @@ class MessageViewModelTest {
             eventually { assertEquals("kept draft", packetRepository.getDraft(draftContact, sourceA)) }
             assertTrue(packetRepository.storedPackets.isEmpty(), "the rolled-back insert persisted no queued row")
             assertFalse(clear.saveCommitted, "the rolled-back transaction records no commit")
+            assertFalse(accepted, "a rolled-back send never reports acceptance")
+            assertEquals(0, committed, "a rolled-back send never reports a commit")
             assertEquals(
                 DraftClear.SaveInterruption.FAILED,
                 clear.interruptSave(),
@@ -3033,12 +3047,14 @@ class MessageViewModelTest {
             awaitDraftState(target, text, MessageViewModel.DraftRestore(draftContact, source, text, generation = 0L))
             target.setDraftMessage(text)
             var acceptances = 0
+            var commits = 0
             assertTrue(
                 target.sendMessage(
                     str = text,
                     contactKey = draftContact,
                     replyId = null,
                     owner = assertNotNull(target.currentDraftOwner()),
+                    onCommitted = { commits++ },
                     onAccepted = { acceptances++ },
                 ),
             )
@@ -3047,6 +3063,7 @@ class MessageViewModelTest {
             testDispatcher.scheduler.advanceTimeBy(300L)
             testDispatcher.scheduler.runCurrent()
             assertEquals(1, acceptances)
+            assertEquals(1, commits)
             assertEquals("", target.draftMessage.value)
             assertEquals("", packetRepository.getDraft(draftContact, source))
             val saved = packetRepository.storedPackets.single()
@@ -3081,12 +3098,14 @@ class MessageViewModelTest {
             assertDraftRead(source = sourceA)
             target.setDraftMessage("sent in A")
             var accepted = false
+            var committed = 0
             assertTrue(
                 target.sendMessage(
                     str = "sent in A",
                     contactKey = draftContact,
                     replyId = null,
                     owner = assertNotNull(target.currentDraftOwner()),
+                    onCommitted = { committed++ },
                     onAccepted = { accepted = true },
                 ),
             )
@@ -3094,6 +3113,7 @@ class MessageViewModelTest {
             eventually { assertEquals("", packetRepository.getDraft(draftContact, sourceA)) }
             assertTrue(scripted.draftClears.single().saveCommitted)
             assertFalse(accepted)
+            assertEquals(1, committed, "a committed interrupted send reports its commit once")
             awaitDraftState(target, "", MessageViewModel.DraftRestore(draftContact, sourceA, "", generation = 0L))
             testDispatcher.scheduler.advanceTimeBy(300L)
             testDispatcher.scheduler.runCurrent()

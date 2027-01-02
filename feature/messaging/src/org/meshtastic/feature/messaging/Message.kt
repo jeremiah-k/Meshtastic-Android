@@ -558,9 +558,10 @@ fun MessageScreen(
                                     it.contactKey == contactKey && it.generation == 0L
                                 }
                         val sentText = event.text
-                        // The exact captured selection rides on the send: acceptance clears the target only while
-                        // it is still that same selection, so clearing and re-selecting an equal row while an
-                        // earlier send is suspended keeps the newer selection.
+                        // The exact captured selection rides on the send: the admitted commit clears the target only
+                        // while it is still that same selection, so clearing and re-selecting an equal row while an
+                        // earlier send is suspended keeps the newer selection. The clear rides the commit callback
+                        // rather than acceptance, so a commit observed after an interruption also retires the reply.
                         val sentReply = replyTarget.capture()
                         viewModel.sendMessage(
                             str = sentText,
@@ -568,8 +569,13 @@ fun MessageScreen(
                             replyId = sentReply?.packetId,
                             owner = owner,
                             replySource = sentReply?.source,
-                            onAccepted = {
+                            onCommitted = {
+                                // The admitted insert committed, whether or not acceptance was reported. The reply
+                                // target is screen-lifetime state, so a late commit after this screen is gone clears
+                                // only the disposed holder; a recreated screen starts with a fresh target.
                                 replyTarget.clearIfCurrent(sentReply)
+                            },
+                            onAccepted = {
                                 if (
                                     sendOwnershipMatches(
                                         capturedOwner = owner,

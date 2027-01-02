@@ -1060,34 +1060,38 @@ class MessageViewModel(
      * when [owner] no longer matches the view model's composer ownership or a reply target belongs to another source. A
      * null [owner] names the pre-first-restore generation-0 composer; a handoff rejects it. Once the synchronous
      * ownership check passes, the send is bound to the captured database source through its suspensions and
-     * persistence, and [onAccepted] runs on the main dispatcher only after the queued row was admitted. The submission
-     * is reserved synchronously under the stable logical draft identity — storage incarnation, conversation and the
-     * view model's draft edit revision — so a repeated Send or Enter action for the same draft is rejected while one is
-     * pending, including after screen recreation, a same-storage pool reopen or a same-storage round trip, while
-     * another identity can send concurrently. The reservation releases on acceptance, refusal, failure or cancellation,
-     * and only removes its own entry. The submission also creates a [DraftClear] synchronously for its submitted text
-     * and the positively known stored draft it edited past for that storage and conversation — an adoption's replaced
-     * value, an observation from an older revision, or, when the composer had no observation yet, the stored draft read
-     * back from the admitted database — resolving that prior after it has waited for in-flight draft writes, so a flush
-     * that just committed a superseded or intermediate draft is still retired by the admitted clear. Passing it into
-     * the admitted queued save clears the stored draft in the send's own database write while the token is live and the
-     * stored text equals that prior draft or matches the submission modulo surrounding whitespace — so an acceptance
-     * that settles after the composer switched databases stays durable for a fresh view model without touching an
-     * unrelated stored draft. The send waits on the draft persistence mutex before admission so a `NonCancellable`
-     * flush that started earlier finishes first, while writers queued after the synchronous reservation re-check that
-     * reservation and revision under the same mutex and skip stale drafts. A newer user edit or clear invalidates the
-     * clear before advancing the revision, so an earlier delayed admission cannot remove a draft the user changed away
-     * and back. The finally block releases the reservation for a save that never entered or already resolved and
-     * invalidates the token so no late transaction can clear a later draft; an interruption before the transaction
-     * entry atomically abandons insert admission, so a callback still waiting for its connection can never insert after
-     * the send releases. When the interruption finds the admitted insert transaction in progress, the exact reservation
-     * and live clear token stay owned until the transaction resolves: a commit settles only the matching volatile
-     * composer state and reloads the admitted database without invoking [onAccepted], while a rollback releases the
-     * reservation and re-arms the draft for retry. A send that ends without retiring the draft — a refusal, a failure,
-     * a cancellation before the admitted insert transaction won admission (including a cancellation after the save was
-     * marked but before its source check admitted the insert, which atomically abandons insertion), or a transaction
-     * that definitively rolls back — releases the reservation and re-arms the flush for retry. Settlement never writes
-     * a blank draft: only the admitted insert transaction clears the matching stored text, and acceptance retires only
+     * persistence. [onCommitted] runs on the main dispatcher exactly when this submission's admitted queued insert
+     * commits — on a queued outcome, after an interruption that observes the commit, or when an in-progress transaction
+     * resolves as committed — while [onAccepted] runs on the main dispatcher only when the use case returns a queued
+     * outcome. Neither callback runs when the submission is refused, rolled back, or abandoned before its insert
+     * transaction admits it. The submission is reserved synchronously under the stable logical draft identity — storage
+     * incarnation, conversation and the view model's draft edit revision — so a repeated Send or Enter action for the
+     * same draft is rejected while one is pending, including after screen recreation, a same-storage pool reopen or a
+     * same-storage round trip, while another identity can send concurrently. The reservation releases on acceptance,
+     * refusal, failure or cancellation, and only removes its own entry. The submission also creates a [DraftClear]
+     * synchronously for its submitted text and the positively known stored draft it edited past for that storage and
+     * conversation — an adoption's replaced value, an observation from an older revision, or, when the composer had no
+     * observation yet, the stored draft read back from the admitted database — resolving that prior after it has waited
+     * for in-flight draft writes, so a flush that just committed a superseded or intermediate draft is still retired by
+     * the admitted clear. Passing it into the admitted queued save clears the stored draft in the send's own database
+     * write while the token is live and the stored text equals that prior draft or matches the submission modulo
+     * surrounding whitespace — so an acceptance that settles after the composer switched databases stays durable for a
+     * fresh view model without touching an unrelated stored draft. The send waits on the draft persistence mutex before
+     * admission so a `NonCancellable` flush that started earlier finishes first, while writers queued after the
+     * synchronous reservation re-check that reservation and revision under the same mutex and skip stale drafts. A
+     * newer user edit or clear invalidates the clear before advancing the revision, so an earlier delayed admission
+     * cannot remove a draft the user changed away and back. The finally block releases the reservation for a save that
+     * never entered or already resolved and invalidates the token so no late transaction can clear a later draft; an
+     * interruption before the transaction entry atomically abandons insert admission, so a callback still waiting for
+     * its connection can never insert after the send releases. When the interruption finds the admitted insert
+     * transaction in progress, the exact reservation and live clear token stay owned until the transaction resolves: a
+     * commit settles only the matching volatile composer state, reloads the admitted database and invokes [onCommitted]
+     * without invoking [onAccepted], while a rollback releases the reservation and re-arms the draft for retry. A send
+     * that ends without retiring the draft — a refusal, a failure, a cancellation before the admitted insert
+     * transaction won admission (including a cancellation after the save was marked but before its source check
+     * admitted the insert, which atomically abandons insertion), or a transaction that definitively rolls back —
+     * releases the reservation and re-arms the flush for retry with neither callback invoked. Settlement never writes a
+     * blank draft: only the admitted insert transaction clears the matching stored text, and acceptance retires only
      * this composer's matching local overlay, reloading the live database where the conversation is on screen. A flush
      * owned by another conversation never blocks the failed draft's detached recovery.
      */
@@ -1097,6 +1101,7 @@ class MessageViewModel(
         replyId: Int?,
         owner: DraftOwner?,
         replySource: DatabaseSource? = null,
+        onCommitted: (() -> Unit)? = null,
         onAccepted: (() -> Unit)? = null,
     ): Boolean {
         val expectedOwner = currentDraftOwner()?.takeIf { current -> ownerAdmitted(owner, current) }
@@ -1114,11 +1119,26 @@ class MessageViewModel(
         val supersededFlush = pendingDraftPersistence
         pendingDraftPersistence = null
         supersededFlush?.cancel()
-        launchAdmittedDraftSend(draftClear, identity, expectedSource, str, contactKey, replyId, onAccepted)
+        launchAdmittedDraftSend(
+            draftClear,
+            identity,
+            expectedSource,
+            str,
+            contactKey,
+            replyId,
+            onCommitted,
+            onAccepted,
+        )
         return true
     }
 
-    /** Runs one reserved submission's admitted send and resolves its [DraftClear] token however the send ends. */
+    /**
+     * Runs one reserved submission's admitted send and resolves its [DraftClear] token however the send ends.
+     * [onCommitted] runs once on the view model's main dispatcher when this submission's admitted insert commits — on a
+     * queued outcome, after an interruption that observes the commit, or when an in-progress transaction resolves as
+     * committed — and never on refusal, rollback, or abandoned admission. [onAccepted] runs only when the use case
+     * returns a queued outcome, also on the main dispatcher.
+     */
     private fun launchAdmittedDraftSend(
         draftClear: DraftClear,
         identity: DraftIdentity,
@@ -1126,6 +1146,7 @@ class MessageViewModel(
         str: String,
         contactKey: String,
         replyId: Int?,
+        onCommitted: (() -> Unit)?,
         onAccepted: (() -> Unit)?,
     ) {
         safeLaunch(errorEvents = sendErrorEvents, tag = "sendMessage") {
@@ -1153,6 +1174,7 @@ class MessageViewModel(
                 accepted = outcome is SendMessageOutcome.Queued
                 if (accepted) {
                     settleAcceptedDraft(identity, expectedSource, str)
+                    onCommitted?.invoke()
                     onAccepted?.invoke()
                 }
                 reportTransparentMode(outcome)
@@ -1171,8 +1193,15 @@ class MessageViewModel(
                     // The admitted transaction is already running inside the manager-lane callback, so it can neither
                     // be abandoned nor clear a later draft: keep the exact reservation and live token (whose matching
                     // clear stays authorized) until the transaction records commit or rollback, then settle or release
-                    // asynchronously without blocking the send or reporting acceptance.
-                    resolveInterruptedAdmittedSend(draftClear, identity, expectedSource, str)
+                    // asynchronously without blocking the send. A commit resolves through [onCommitted]; a rollback
+                    // reports neither callback.
+                    resolveInterruptedAdmittedSend(
+                        draftClear,
+                        identity,
+                        expectedSource,
+                        str,
+                        onCommitted,
+                    )
                 } else {
                     val committedAfterInterruption = interruption == DraftClear.SaveInterruption.COMMITTED
                     // Retire the token before releasing the reservation: a save that lost its admission before the
@@ -1184,8 +1213,8 @@ class MessageViewModel(
                     if (committedAfterInterruption) {
                         // The admitted transaction committed even though the caller observed cancellation or a
                         // post-commit failure. Retire the matching volatile state and reload the admitted database
-                        // without persisting a blank draft or running the acceptance callback for an outcome it never
-                        // received.
+                        // without persisting a blank draft, then report the commit through [onCommitted] because the
+                        // acceptance callback never runs for an outcome it never received.
                         settleAcceptedDraft(identity, expectedSource, str)
                     }
                     dropRetainedDraftRevisions(identity.storageKey)
@@ -1200,6 +1229,9 @@ class MessageViewModel(
                     val mayHaveRetiredDraft = accepted || committedAfterInterruption
                     if (!mayHaveRetiredDraft && !pendingFlushOwnsThisDraft) {
                         rearmPendingDraftPersistence(identity.storageKey, contactKey)
+                    }
+                    if (committedAfterInterruption) {
+                        onCommitted?.invoke()
                     }
                 }
             }
@@ -1261,7 +1293,8 @@ class MessageViewModel(
      * manual clear keeps its state. The admitted insert transaction is the only writer that clears the stored draft;
      * settlement retires only this composer's matching local and saved overlays, records no durable blank write, and
      * reloads the live admitted database when the conversation is on screen so a draft another composer persisted after
-     * the insert surfaces instead of a stale blank. No acceptance callback runs for an interrupted outcome.
+     * the insert surfaces instead of a stale blank. Settlement itself reports nothing: the caller invokes `onCommitted`
+     * when the insert committed, and `onAccepted` runs only for a queued outcome.
      */
     private fun settleAcceptedDraft(reservation: DraftIdentity, expectedSource: DatabaseSource, acceptedText: String) {
         val storageKey = reservation.storageKey
@@ -1301,15 +1334,17 @@ class MessageViewModel(
      * abandoned by its database timeout, or a caller cancelled after the transaction entry won insert admission. The
      * exact reservation and live clear token stay owned until the transaction records its durable result, so a
      * same-revision retry is rejected before commit and the intended clear still matches. A commit settles only the
-     * matching revision without invoking acceptance; a rollback releases the reservation and re-arms the draft for
-     * retry. Only an actual in-progress transaction reaches this waiter; a save that never entered or already failed
-     * creates none.
+     * matching revision and reports the commit through [onCommitted] without invoking the acceptance callback; a
+     * rollback releases the reservation and re-arms the draft for retry. This waiter resumes on the view model's main
+     * dispatcher, so [onCommitted] runs there after a late commit even when the screen that supplied it is gone. Only
+     * an actual in-progress transaction reaches this waiter; a save that never entered or already failed creates none.
      */
     private fun resolveInterruptedAdmittedSend(
         token: DraftClear,
         reservation: DraftIdentity,
         expectedSource: DatabaseSource,
         acceptedText: String,
+        onCommitted: (() -> Unit)?,
     ) {
         safeLaunch(tag = "resolveInterruptedSend") {
             val committed = token.awaitSaveResolution()
@@ -1321,7 +1356,9 @@ class MessageViewModel(
                 pendingSendReservations.remove(reservation)
             }
             dropRetainedDraftRevisions(reservation.storageKey)
-            if (!committed) {
+            if (committed) {
+                onCommitted?.invoke()
+            } else {
                 val pendingFlushOwnsThisDraft =
                     pendingDraftPersistence?.isActive == true && draftContactKey == reservation.contactKey
                 if (!pendingFlushOwnsThisDraft) {
