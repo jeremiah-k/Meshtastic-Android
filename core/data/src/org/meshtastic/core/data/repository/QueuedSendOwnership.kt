@@ -375,9 +375,8 @@ internal class QueuedSendOwnership(private val dbManager: DatabaseProvider) {
             val registration = captureClaimRegistration(rowId, owner)
             if (registration.token == 0L) {
                 // A recorded owner without a row or active registration is a stale mesh-only binding. Do not commit
-                // a
-                // DAO ENROUTE transition for an unregistered row, since a late initial registration arriving before
-                // acceptance would make the stale claim reject and orphan the ENROUTE row.
+                // a DAO ENROUTE transition for an unregistered row, since a late initial registration arriving
+                // before acceptance would make the stale claim reject and orphan the ENROUTE row.
                 QueuedClaim.PendingRegistration
             } else {
                 when (val claimed = claim(rowId, registration)) {

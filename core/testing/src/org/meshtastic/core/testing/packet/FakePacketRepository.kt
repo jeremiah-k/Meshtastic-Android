@@ -850,8 +850,7 @@ class FakePacketRepository :
                 // Owner-registered live queued work is retryable even after enumeration already applied its
                 // obligation, as long as no active claim holds the row. The fake retires bindings only on claim and
                 // enumeration transitions, so the binding is also checked against the row it names, the invariant
-                // the
-                // real ownership registry maintains by retiring bindings when a row leaves the queue.
+                // the real ownership registry maintains by retiring bindings when a row leaves the queue.
                 val registeredQueuedOwner =
                     owners[id]?.takeIf { binding ->
                         binding.owner.opaqueToken() == ownerToken &&
