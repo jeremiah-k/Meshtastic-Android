@@ -320,13 +320,14 @@ class SendMessageUseCaseTest {
         assertTrue(send.isActive, "the send suspends parked inside its preflight read")
 
         // The caller's job dies while the preflight is parked; the parked read still completes and returns the
-        // expected source, so the send resumes cancelled with no cooperative checkpoint ahead of the save.
+        // expected source, so the send resumes cancelled and must refuse at its own checkpoint before the save.
         send.cancel()
         preflightGate.complete(Unit)
         send.join()
 
         assertFalse(clear.saveStarted, "a dead caller never reaches the admission marker")
         assertFalse(clear.saveCommitted, "a dead caller commits no save")
+        assertEquals(0, wrapped.admittedSaveEntries, "a dead caller never enters the admitted save")
         assertEquals(0, inner.admittedSaves.size, "no durable save is attempted for a dead caller")
         assertEquals(0, inner.savedPackets.size)
     }
@@ -705,6 +706,9 @@ class SendMessageUseCaseTest {
         /** Whether the token reached this save already marked — the use case must hand over an unmarked token. */
         var clearMarkedAtSaveEntry: Boolean = false
 
+        /** Calls that reached the admitted save, counted before its own entry check can reject the caller. */
+        var admittedSaveEntries: Int = 0
+
         override suspend fun activeSource(): DatabaseSource {
             // A parked preflight read whose suspension resumes cancelled but still returns its value: exactly the
             // non-cooperative last preflight a dead caller passes through on its way to the save.
@@ -723,6 +727,7 @@ class SendMessageUseCaseTest {
             source: DatabaseSource,
             clearDraftMatching: DraftClear?,
         ): PersistedQueuedPacket? {
+            admittedSaveEntries++
             clearMarkedAtSaveEntry = clearDraftMatching?.saveStarted ?: false
             // This save owns the boundary the real repository owns: refuse a dead caller at its entry check, then
             // mark the token only after that check and immediately before the held durable write.

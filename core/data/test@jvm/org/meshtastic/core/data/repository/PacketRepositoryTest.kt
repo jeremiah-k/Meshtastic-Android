@@ -5071,15 +5071,30 @@ class PacketRepositoryTest : CommonPacketRepositoryTest() {
             dbProvider.switchTo(dbB)
             repository.setDraft(contact, "draft in B", dbB.source)
             repository.savePacket(0, contact, textPacket(id = 2, text = "cleared in B"), 2L)
+            val queued = repository.saveQueuedPacket(0, contact, queuedPacket(3, "queued in B"), 3L)
+            val claim = assertIs<QueuedClaim.Claimed>(repository.claimQueuedPacket(queued.id, queued.ownerToken))
+            assertEquals(
+                claim.attemptToken,
+                repository.getActiveAttemptToken(claim.id),
+                "the active database's claim owns its row before the clear",
+            )
             repository.clearPacketDB()
 
             assertNull(dbB.packetDao().getDraft(contact), "the active database's settings row is cleared")
-            assertEquals(0, dbB.packetDao().getMessageCount(contact))
+            assertEquals(emptyList<String>(), messagesOf(dbB, contact), "the active database's rows are cleared")
+            assertNull(
+                repository.getActiveAttemptToken(claim.id),
+                "the active database's claimed send ownership is forgotten",
+            )
             assertEquals("draft in A", dbA.packetDao().getDraft(contact), "the other database's draft survives")
-            assertEquals(1, dbA.packetDao().getMessageCount(contact))
+            assertEquals(listOf("kept in A"), messagesOf(dbA, contact), "the other database's rows survive")
             dbProvider.switchTo(dbA)
             assertEquals("draft in A", repository.getDraft(contact, dbA.source))
-            assertEquals(1, repository.getMessageCount(contact))
+            assertEquals(
+                listOf("kept in A"),
+                repository.getMessagesFrom(contact, getNode = ::testNode).first().map { it.text },
+                "the repository reads only the surviving database's rows after the clear",
+            )
         } finally {
             if (dbProvider.currentDb.value !== dbA) dbProvider.switchTo(dbA)
             dbB.close()
@@ -5204,8 +5219,15 @@ class PacketRepositoryTest : CommonPacketRepositoryTest() {
         repository.setDraft(contact, "kept draft", db.source)
         repository.savePacket(0, contact, textPacket(id = 1, text = "kept"), 1L)
 
-        repository.deleteContacts(emptyList())
+        var writeAdmissions = 0
+        dbProvider.beforeWithDb = { writeAdmissions += 1 }
+        try {
+            repository.deleteContacts(emptyList())
+        } finally {
+            dbProvider.beforeWithDb = {}
+        }
 
+        assertEquals(0, writeAdmissions, "an empty contact list must not be admitted for a database write")
         assertEquals("kept draft", db.packetDao().getDraft(contact))
         assertEquals(1, db.packetDao().getMessageCount(contact))
     }

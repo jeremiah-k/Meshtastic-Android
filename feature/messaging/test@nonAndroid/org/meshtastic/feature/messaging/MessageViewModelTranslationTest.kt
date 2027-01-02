@@ -66,6 +66,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private const val SNACKBAR_NOT_REQUIRED = "already-in-your-language"
@@ -430,16 +431,23 @@ class MessageViewModelTranslationTest {
     }
 
     @Test
-    fun translationPromptKeptWhileNoDifferentSourcePublishes() = runTest {
+    fun translationPromptKeptWhenItsOwnSourcePublishes() = runTest {
         translationService.translateResult =
             TranslationResult.ModelDownloadRequired(languageTags = listOf("es"), estimatedSizeMb = 30)
-        viewModel.translateMessage(admittedMessage())
+        // A row stamped with sourceB opens the prompt while sourceA is still published; when sourceB then publishes,
+        // the collector observes a real emission matching the prompt's own source and must keep the prompt.
+        val sourceB = DatabaseSource()
+        viewModel.translateMessage(message.copy(source = sourceB))
         advanceUntilIdle()
-        assertIs<TranslationDialogState.DownloadPrompt>(viewModel.translationDialogState.value)
+        val prompt = assertIs<TranslationDialogState.DownloadPrompt>(viewModel.translationDialogState.value)
+        assertSame(sourceB, prompt.message.source)
 
-        // Paired control for translationPromptClearedWhenADifferentSourcePublishes: with no new source published the
-        // prompt survives — only a real publication supersedes it.
-        assertTrue(viewModel.translationDialogState.value is TranslationDialogState.DownloadPrompt)
+        packetRepository.publishMessageSource(sourceB)
+        advanceUntilIdle()
+
+        val kept = assertIs<TranslationDialogState.DownloadPrompt>(viewModel.translationDialogState.value)
+        assertSame(sourceB, kept.message.source)
+        assertEquals(listOf("es"), kept.languageTags)
     }
 
     @Test

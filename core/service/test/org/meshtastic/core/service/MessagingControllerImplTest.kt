@@ -174,7 +174,7 @@ class MessagingControllerImplTest {
         persisted =
         PersistedPacket(
             id = PersistedPacketId(myNodeNum = MY_NODE_NUM, uuid = 7L),
-            packet = DataPacket(to = contactKey, channel = 0, text = "hello"),
+            packet = DataPacket(to = contactKey, channel = 0, text = "hello").apply { id = 7 },
             source = source,
             attemptToken = 11L,
         ),

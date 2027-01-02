@@ -410,6 +410,48 @@ class QueuedClaimSubmissionTest {
         }
     }
 
+    @Test
+    fun `a production queued send permanently refused before submit fails its row without rollback or retry`() =
+        runTest {
+            val fixture = RoomSubmissionFixture(backgroundScope, testScheduler)
+            fixture.start()
+            try {
+                val saved =
+                    fixture.repository.saveQueuedPacket(
+                        myNodeNum = 0,
+                        contactKey = CONTACT,
+                        packet = queuedPacket(OLD_PACKET_ID, "permanently refused", dataType = 0),
+                        receivedTime = 1L,
+                    )
+                val connection = FakeRadioController().apply { setConnectionState(ConnectionState.Connected) }
+                val radioController =
+                    object : RadioController by connection {
+                        override suspend fun sendQueuedMessage(claim: QueuedClaim.Claimed) {
+                            fixture.handler.sendQueuedData(claim)
+                        }
+                    }
+                val sender = SendQueuedMessage(claimsOf(fixture.repository), radioController)
+
+                val outcome = sender.run(saved.id.uuid, saved.id.myNodeNum, 0, saved.ownerToken)
+
+                assertEquals(WorkOutcome.Failure, outcome)
+                assertTrue(fixture.sentPaced.isEmpty(), "a permanently refused send must never reach paced submission")
+                val row =
+                    assertNotNull(
+                        fixture.db.packetDao().getPacketByPersistedId(saved.id.myNodeNum, saved.id.uuid),
+                        "the refused row must remain stored",
+                    )
+                assertEquals(MessageStatus.ERROR, row.data.status)
+                assertEquals(OLD_PACKET_ID, row.packetId)
+                assertNotEquals(MessageStatus.QUEUED, row.data.status)
+                assertNotEquals(MessageStatus.ENROUTE, row.data.status)
+                assertNull(fixture.repository.getActiveAttemptToken(saved.id))
+                assertFalse(fixture.repository.getQueuedPackets().any { it.id == saved.id })
+            } finally {
+                fixture.close()
+            }
+        }
+
     private fun claimsOf(repository: PacketRepository): QueuedPacketClaims = object : QueuedPacketClaims {
         override suspend fun claimQueuedPacket(id: PersistedPacketId, expectedOwner: String?): QueuedClaim =
             repository.claimQueuedPacket(id, expectedOwner)
@@ -428,13 +470,14 @@ class QueuedClaimSubmissionTest {
             repository.markQueuedPacketFailed(claim)
     }
 
-    private fun queuedPacket(id: Int, text: String): DataPacket = DataPacket(
-        to = NodeAddress.numToDefaultId(PEER),
-        bytes = text.encodeToByteArray().toByteString(),
-        dataType = PortNum.TEXT_MESSAGE_APP.value,
-        id = id,
-        status = MessageStatus.QUEUED,
-    )
+    private fun queuedPacket(id: Int, text: String, dataType: Int = PortNum.TEXT_MESSAGE_APP.value): DataPacket =
+        DataPacket(
+            to = NodeAddress.numToDefaultId(PEER),
+            bytes = text.encodeToByteArray().toByteString(),
+            dataType = dataType,
+            id = id,
+            status = MessageStatus.QUEUED,
+        )
 
     private enum class QueuePath {
         WORKER,

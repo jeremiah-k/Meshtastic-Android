@@ -58,6 +58,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.toByteString
 import org.meshtastic.core.database.DatabaseProvider
 import org.meshtastic.core.database.DbFlowStalledException
@@ -1988,8 +1989,34 @@ abstract class CommonPacketRepositoryTest {
 
     @Test
     fun `resendMessage returns null for a missing row`() = runTest(testDispatcher) {
+        val contact = "0^all"
+        val unrelated =
+            repository.savePacket(
+                0,
+                contact,
+                textPacket(id = 1, text = "unrelated").copy(status = MessageStatus.ERROR),
+                1_000L,
+            )
+        val queuedBefore = repository.getQueuedPackets()
+        val unrelatedBefore = repository.getPacketByPersistedId(unrelated)
+        val countBefore = repository.getMessageCount(contact)
+        val dao = dbProvider.currentDb.value.packetDao()
+
         assertNull(
             repository.resendMessage(uuid = 12345L, packetId = 2, source = dbProvider.currentDb.value.source),
+        )
+
+        assertEquals(queuedBefore, repository.getQueuedPackets(), "a missing-row resend queues nothing")
+        assertNull(dao.getPacketByUuid(12345L), "a missing-row resend writes no row for the missing uuid")
+        assertEquals(
+            unrelatedBefore,
+            repository.getPacketByPersistedId(unrelated),
+            "a missing-row resend leaves unrelated rows untouched",
+        )
+        assertEquals(
+            countBefore,
+            repository.getMessageCount(contact),
+            "a missing-row resend leaves the message count unchanged",
         )
     }
 
@@ -2404,17 +2431,22 @@ abstract class CommonPacketRepositoryTest {
             repository.savePacket(0, contact, textPacket(id = 4, text = "b filtered"), 2L, filtered = true)
             dbProvider.switchTo(dbA)
 
+            val firstObservationParked = CompletableDeferred<Unit>()
+            val releaseFirstQuery = CompletableDeferred<Unit>()
             val failGate = CompletableDeferred<Unit>()
-            val failingObservationStarted = atomic(false)
             val observeCalls = atomic(0)
             val provider =
                 object : DatabaseProvider by dbProvider {
                     override fun <T> observeCurrentDb(name: String?, query: (MeshtasticDatabase) -> Flow<T>): Flow<T> =
                         flow {
-                            observeCalls.incrementAndGet()
-                            if (failingObservationStarted.compareAndSet(false, true)) {
+                            if (observeCalls.incrementAndGet() == 1) {
+                                // The observation latched A before B was published but invokes its query
+                                // callback only after B's publication, so A's query captures a revision
+                                // that already covers the switch to B.
+                                firstObservationParked.complete(Unit)
+                                releaseFirstQuery.await()
                                 coroutineScope {
-                                    val queryJob = launch { query(dbA).collect {} }
+                                    val queryJob = launch(start = CoroutineStart.UNDISPATCHED) { query(dbA).collect {} }
                                     try {
                                         failGate.await()
                                     } finally {
@@ -2434,14 +2466,27 @@ abstract class CommonPacketRepositoryTest {
             val collector = launchPagedCollector(contact, showFiltered = false, cachingScope, presenter)
 
             try {
-                presenter.awaitPresentedContent(listOf("a filtered", "a normal"))
+                withContext(Dispatchers.Default) {
+                    withTimeout(5_000L) { firstObservationParked.await() }
+                }
 
-                presenter.clearRecordedPages()
                 dbProvider.switchTo(dbB)
-                presenter.awaitPresentedContent(emptyList())
+                testDispatcher.scheduler.runCurrent()
+                releaseFirstQuery.complete(Unit)
+                testDispatcher.scheduler.runCurrent()
                 failGate.complete(Unit)
+                testDispatcher.scheduler.runCurrent()
 
-                presenter.awaitPresentedContent(listOf("b normal"))
+                val presented =
+                    withContext(Dispatchers.Default) {
+                        withTimeoutOrNull(5_000L) {
+                            presenter.snapshots.first { page -> page.map { it.text } == listOf("b normal") }
+                        }
+                    }
+                assertNotNull(
+                    presented,
+                    "B's rows must present without another publication after A's retired observation fails",
+                )
                 assertFalse(
                     presenter.events.value.any { page ->
                         page.map { it.text } == listOf("a filtered", "a normal")
@@ -2459,6 +2504,8 @@ abstract class CommonPacketRepositoryTest {
                 collector.cancelAndJoin()
                 cachingJob.cancelAndJoin()
             } finally {
+                releaseFirstQuery.complete(Unit)
+                failGate.complete(Unit)
                 collector.cancel()
                 cachingJob.cancel()
                 dbB.close()

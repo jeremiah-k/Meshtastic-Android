@@ -96,6 +96,39 @@ class MessageStatusDialogDatabaseScopeTest {
     }
 
     @Test
+    fun statusDialogKeepsItsOwnRowWhileAnotherSourcesRowIsListedBeforePublication() = runComposeUiTest {
+        val sourceA = DatabaseSource()
+        val sourceB = DatabaseSource()
+        val chat = Chat()
+        chat.publish(listOf(failedMessage(1, sourceA)))
+        val resent = mutableListOf<Message>()
+        val published = mutableStateOf<DatabaseSource?>(sourceA)
+        show(chat, published, onResend = { resent += it })
+        chat.finishReload()
+
+        openStatusDialog()
+
+        // The list reloads the same uuid from another database before that source publishes: the open dialog must
+        // keep the clicked sourceA row instead of adopting sourceB's timeout status.
+        chat.publish(
+            listOf(
+                failedMessage(1, sourceB, routingError = Routing.Error.TIMEOUT.value).copy(text = "message 1 replaced"),
+            ),
+        )
+        chat.finishReload()
+        waitUntil { onAllNodesWithText("message 1 replaced").fetchSemanticsNodes().isNotEmpty() }
+
+        onNodeWithText(ORIGINAL_STATUS_TITLE).assertExists()
+        onNodeWithText(ADOPTED_STATUS_TITLE).assertDoesNotExist()
+        onNodeWithText(TIMEOUT_DETAIL).assertDoesNotExist()
+
+        // Publishing sourceB now dismisses the dialog rather than letting it adopt the replacement row.
+        published.value = sourceB
+        waitUntil { onAllNodesWithText("Resend").fetchSemanticsNodes().isEmpty() }
+        assertTrue(resent.isEmpty(), "a superseded dialog must never reach the resend path")
+    }
+
+    @Test
     fun statusDialogSurvivesASameDatabaseReloadOfTheSameUuidRow() = runComposeUiTest {
         val sourceA = DatabaseSource()
         val chat = Chat()

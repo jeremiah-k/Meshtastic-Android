@@ -64,14 +64,24 @@ class FakePacketHandler :
     override fun generatePacketId(): Int = nextPacketId++
 
     override suspend fun sendData(p: DataPacket, admittedSource: DatabaseSource?) {
-        require(p.dataType != 0) { "Port numbers must be non-zero!" }
         if (p.id == 0) p.id = generatePacketId()
+        rejectPortZero(p)
         accept(p, admittedSource, claim = null)
     }
 
     override suspend fun sendQueuedData(claim: QueuedClaim.Claimed) {
-        require(claim.packet.dataType != 0) { "Port numbers must be non-zero!" }
+        if (claim.source == null || claim.attemptToken == 0L || claim.packet.id == 0) {
+            claim.packet.status = MessageStatus.ERROR
+            throw RadioRequestRejectedException("Queued send claim")
+        }
+        rejectPortZero(claim.packet)
         accept(claim.packet, claim.source, claim)
+    }
+
+    private fun rejectPortZero(p: DataPacket) {
+        if (p.dataType != 0) return
+        p.status = MessageStatus.ERROR
+        throw RadioRequestRejectedException("Port numbers must be non-zero!", permanent = true)
     }
 
     private fun accept(p: DataPacket, admittedSource: DatabaseSource?, claim: QueuedClaim.Claimed?) {
