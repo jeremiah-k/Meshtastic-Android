@@ -16,20 +16,30 @@
  */
 package org.meshtastic.feature.messaging
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingSource
+import androidx.paging.PagingState
+import androidx.paging.compose.collectAsLazyPagingItems
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -281,6 +291,77 @@ class MessageSelectionUiTest {
 
         assertEquals(1, stale.writes.size)
         assertEquals(1, fresh.writes.size)
+    }
+
+    @Test
+    fun selectingARowThroughItsActionsSheetSelectsThatRowAndSource() = runComposeUiTest {
+        val recorder = DeleteRecorder()
+        val sourceA = DatabaseSource()
+        val row = message(1, sourceA)
+        val pager =
+            Pager(PagingConfig(pageSize = 50, enablePlaceholders = false)) {
+                object : PagingSource<Int, Message>() {
+                    override fun getRefreshKey(state: PagingState<Int, Message>): Int? = null
+
+                    override suspend fun load(params: LoadParams<Int>): LoadResult<Int, Message> =
+                        LoadResult.Page(listOf(row), prevKey = null, nextKey = null)
+                }
+            }
+        var ui: MessageSelectionUi? = null
+        setContent {
+            CompositionLocalProvider(LocalClipboard provides RecordingClipboard()) {
+                MaterialTheme {
+                    val selectionUi =
+                        rememberMessageSelectionUi(messageSource = sourceA, deleteMessages = recorder::deleteMessages)
+                    ui = selectionUi
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        selectionUi.SelectionTopBar(searching = { false }, visibleSnapshot = { listOf(row) })
+                        selectionUi.DeleteDialogIfPending()
+                        MessageListPaged(
+                            state =
+                            MessageListPagedState(
+                                nodes = listOf(row.node),
+                                ourNode = row.node,
+                                messages = pager.flow.collectAsLazyPagingItems(),
+                                selection = selectionUi.selection,
+                                contactKey = "0^all",
+                                messageSource = sourceA,
+                            ),
+                            handlers =
+                            MessageListHandlers(
+                                onUnreadChanged = { _, _ -> },
+                                onSendReaction = { _, _, _ -> },
+                                onClickChip = {},
+                                onDeleteMessages = {},
+                                onResendMessage = {},
+                                onReply = {},
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+        waitUntil { ui != null }
+        waitUntil { onAllNodesWithText("message 1").fetchSemanticsNodes().isNotEmpty() }
+
+        // Enter selection through the row itself: its actions sheet's Select toggles the row under its own token.
+        onNodeWithText("message 1").performTouchInput { doubleClick() }
+        onNodeWithContentDescription("More message actions").performClick()
+        waitUntil { onAllNodesWithText("Select").fetchSemanticsNodes().isNotEmpty() }
+        onNodeWithText("Select").performClick()
+        waitUntil { onAllNodesWithText("Select").fetchSemanticsNodes().isEmpty() }
+        waitForIdle()
+        assertEquals(setOf(1L), ui!!.selection.selectedIds.value)
+
+        // Delete acts on the row the list selected: its uuid and its source token.
+        onNodeWithContentDescription("Delete").performClick()
+        waitUntil { onAllNodesWithText("Delete").fetchSemanticsNodes().isNotEmpty() }
+        onNodeWithText("Delete").performClick()
+        waitForIdle()
+        assertEquals(1, recorder.calls.size)
+        assertEquals(listOf(1L), recorder.calls.single().first)
+        assertSame(sourceA, recorder.calls.single().second)
     }
 
     @Test

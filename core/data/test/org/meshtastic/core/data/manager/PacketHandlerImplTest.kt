@@ -1672,6 +1672,7 @@ class PacketHandlerImplTest {
         runCurrent()
 
         assertTrue(failure.permanent)
+        assertTrue(packet.id != 0)
         assertEquals(MessageStatus.ERROR, packet.status)
         assertTrue(fixture.sendPacedIds.isEmpty())
         assertTrue(fixture.sentTextIds().isEmpty())
@@ -1697,6 +1698,7 @@ class PacketHandlerImplTest {
             failure.message,
         )
         assertEquals(MessageStatus.ERROR, packet.status)
+        assertTrue(fixture.sendPacedIds.isEmpty())
         assertTrue(fixture.sentTextIds().isEmpty())
         assertTrue(fixture.repository.applyOutgoingQueueStatusCalls.isEmpty())
         fixture.shutdown()
@@ -1772,9 +1774,17 @@ class PacketHandlerImplTest {
 
     @Test
     fun `cancelling a superseded claim does not arm a deadline for its replacement`() = runTest {
+        val databases = FakeDatabaseProvider()
         val fake = FakePacketRepository()
-        val scripted = ScriptedPacketRepository(fake)
-        val fixture = fixture(repository = fake, handlerRepository = scripted)
+        val stores = mutableMapOf(databases.currentDb.value.storageIdentity to fake)
+        val routed =
+            StorageScopedPacketRepository(
+                currentStorageIdentity = { databases.currentDb.value.storageIdentity },
+                stores = stores,
+                delegate = fake,
+            )
+        val scripted = ScriptedPacketRepository(routed)
+        val fixture = fixture(repository = fake, handlerRepository = scripted, databases = databases)
         val claimA = claimedRow(fixture, 974)
         val resolving = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -1816,6 +1826,10 @@ class PacketHandlerImplTest {
         runCurrent()
         assertEquals(MessageStatus.ENROUTE, fixture.repository.getPacketByPersistedId(claimB.id)?.status)
         assertEquals(claimB.attemptToken, fixture.repository.getActiveAttemptToken(claimB.id))
+        assertTrue(
+            routed.timeoutCalls.isEmpty(),
+            "cancelling a superseded claim must not attempt a timeout for its replacement: ${routed.timeoutCalls}",
+        )
         fixture.shutdown()
     }
 
@@ -1830,6 +1844,28 @@ class PacketHandlerImplTest {
         assertFalse(refusal.permanent)
         assertEquals(MessageStatus.ERROR, invalid.packet.status)
         assertTrue(fixture.sendPacedIds.isEmpty())
+        assertTrue(fixture.repository.applyOutgoingQueueStatusCalls.isEmpty())
+        assertEquals(MessageStatus.ENROUTE, fixture.repository.getPacketByPersistedId(claim.id)?.status)
+        assertEquals(claim.attemptToken, fixture.repository.getActiveAttemptToken(claim.id))
+        advanceTimeBy(PacketHandlerImpl.SEND_ACK_TIMEOUT)
+        runCurrent()
+        assertEquals(MessageStatus.ENROUTE, fixture.repository.getPacketByPersistedId(claim.id)?.status)
+        fixture.shutdown()
+    }
+
+    @Test
+    fun `a claimed send with a zero packet id refuses before submit`() = runTest {
+        val fixture = fixture()
+        val claim = claimedRow(fixture, 943)
+        val invalid = claim.copy(persisted = claim.persisted.copy(packet = claim.packet.copy(id = 0)))
+
+        val refusal = assertFailsWith<RadioRequestRejectedException> { fixture.handler.sendQueuedData(invalid) }
+
+        assertEquals("Queued send claim was not accepted by the app's radio session", refusal.message)
+        assertFalse(refusal.permanent)
+        assertEquals(MessageStatus.ERROR, invalid.packet.status)
+        assertTrue(fixture.sendPacedIds.isEmpty())
+        assertTrue(fixture.sentTextIds().isEmpty())
         assertTrue(fixture.repository.applyOutgoingQueueStatusCalls.isEmpty())
         assertEquals(MessageStatus.ENROUTE, fixture.repository.getPacketByPersistedId(claim.id)?.status)
         assertEquals(claim.attemptToken, fixture.repository.getActiveAttemptToken(claim.id))
@@ -2271,7 +2307,7 @@ class PacketHandlerImplTest {
         }
     }
 
-    private class ScriptedPacketRepository(private val delegate: FakePacketRepository) : PacketRepository by delegate {
+    private class ScriptedPacketRepository(private val delegate: PacketRepository) : PacketRepository by delegate {
         var resolveOutgoing: suspend (MeshPacket) -> PersistedPacket? = { delegate.resolveOutgoingPacket(it) }
 
         var enroute: suspend () -> List<PersistedPacket> = { delegate.getEnroutePackets() }

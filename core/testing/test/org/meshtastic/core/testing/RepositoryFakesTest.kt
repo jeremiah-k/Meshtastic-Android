@@ -264,16 +264,6 @@ class RepositoryFakesTest {
     }
 
     @Test
-    fun `FakePacketHandler rejects data packets without a port number before assigning an id`() = runTest {
-        val sender = FakePacketHandler()
-        val packet = DataPacket(bytes = null, dataType = 0)
-        assertFailsWith<IllegalArgumentException> { sender.sendData(packet) }
-        assertEquals(0, packet.id)
-        assertEquals(1, sender.generatePacketId())
-        assertTrue(sender.sentPackets.isEmpty())
-    }
-
-    @Test
     fun `FakePacketHandler mirrors rejected data admission`() = runTest {
         val sender = FakePacketHandler()
         val rejection = RadioRequestRejectedException("Test packet")

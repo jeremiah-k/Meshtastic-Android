@@ -1838,7 +1838,9 @@ class MessageViewModelTest {
             testDispatcher.scheduler.advanceTimeBy(300L)
             testDispatcher.scheduler.runCurrent()
             eventually { assertEquals("newer edit", packetRepository.getDraft(draftContact, sourceA)) }
-            assertFalse(clear.matchesStoredDraft("newer edit"), "the user edit invalidated the old clear")
+            // A live token would still match the text it was created for; only invalidation retires it.
+            assertFalse(clear.matchesStoredDraft("sent in A"), "the user edit invalidated the old clear")
+            assertNull(clear.text, "the user edit invalidated the old clear")
 
             release.complete(Unit)
             testDispatcher.scheduler.runCurrent()

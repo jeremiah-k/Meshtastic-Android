@@ -528,7 +528,7 @@ class RadioControllerImplTest {
     @Test
     fun queuedClaimSendSkipsUnboundHistoryPersistenceAndKeepsAnalytics() = runTest {
         val controller = createController(scope = backgroundScope, myNodeNum = 456)
-        val packet = DataPacket(to = NodeAddress.ID_BROADCAST, channel = 1, text = "queued")
+        val packet = DataPacket(to = NodeAddress.ID_BROADCAST, channel = 1, text = "queued").apply { id = 42 }
         val source = packetRepository.activeSource()
         val claim =
             QueuedClaim.Claimed(
