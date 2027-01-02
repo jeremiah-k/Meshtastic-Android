@@ -94,6 +94,62 @@ class DirectMessageSideEffectAdmissionTest {
     }
 
     @Test
+    fun `legacy send to a destination absent from the source keeps favoriting it on the captured session`() = runTest {
+        val fixture = fixture(firmwareVersion = LEGACY_FIRMWARE)
+        fixture.nodeRepository.setNodes(emptyList())
+        fixture.nodeManager.setNodes(emptyList())
+        val favoriteWrites = mutableListOf<Triple<Int, Boolean, DatabaseSource>>()
+        fixture.nodeRepository.onSetFavoriteForSource = { num, favorite, source ->
+            favoriteWrites += Triple(num, favorite, source)
+        }
+
+        val outcome = fixture.send.invoke("Hello", ABSENT_CONTACT, null, fixture.sourceA)
+
+        assertIs<SendMessageOutcome.Queued>(outcome)
+        assertEquals(listOf("favorite:$ABSENT_NUM:true"), fixture.adminA.commands)
+        assertTrue(fixture.adminB.commands.isEmpty())
+        assertTrue(fixture.nodeRepository.nodeDBbyNum.value.isEmpty())
+        assertTrue(fixture.nodeManager.nodeDBbyNodeNum.isEmpty())
+        assertTrue(fixture.nodeRepository.upserted.isEmpty())
+        assertEquals(listOf(Triple(ABSENT_NUM, true, fixture.sourceA)), favoriteWrites)
+        assertEquals(1, fixture.packetRepository.savedPackets.size)
+        assertEquals(1, fixture.messageQueue.enqueued.size)
+    }
+
+    @Test
+    fun `legacy send to an absent destination whose source switches during lookup sends no favorite`() = runTest {
+        val fixture = fixture(firmwareVersion = LEGACY_FIRMWARE)
+        fixture.nodeRepository.setNodes(emptyList())
+        fixture.nodeManager.setNodes(emptyList())
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fixture.nodeRepository.onGetNodeForSource = { _, _ ->
+            entered.complete(Unit)
+            release.await()
+        }
+        val favoriteWrites = mutableListOf<Triple<Int, Boolean, DatabaseSource>>()
+        fixture.nodeRepository.onSetFavoriteForSource = { num, favorite, source ->
+            favoriteWrites += Triple(num, favorite, source)
+        }
+
+        val send = async { fixture.send.invoke("Hello", ABSENT_CONTACT, null, fixture.sourceA) }
+        entered.await()
+        fixture.packetRepository.publishMessageSource(fixture.sourceB)
+        fixture.nodeRepository.publishSource(fixture.sourceB)
+        release.complete(Unit)
+
+        assertEquals(SendMessageOutcome.Refused, send.await())
+        assertTrue(fixture.adminA.commands.isEmpty())
+        assertTrue(fixture.adminB.commands.isEmpty())
+        assertTrue(fixture.nodeRepository.nodeDBbyNum.value.isEmpty())
+        assertTrue(fixture.nodeManager.nodeDBbyNodeNum.isEmpty())
+        assertTrue(fixture.nodeRepository.upserted.isEmpty())
+        assertTrue(favoriteWrites.isEmpty())
+        assertTrue(fixture.packetRepository.savedPackets.isEmpty())
+        assertTrue(fixture.messageQueue.enqueued.isEmpty())
+    }
+
+    @Test
     fun `legacy source-bound favorite is recorded while its admin command is in flight`() = runTest {
         val fixture = fixture(firmwareVersion = LEGACY_FIRMWARE)
         val commandStarted = CompletableDeferred<Unit>()
@@ -652,6 +708,8 @@ class DirectMessageSideEffectAdmissionTest {
         const val LOCAL_NODE = 100
         const val DEST_NUM = 12345
         const val CONTACT = "!dest"
+        const val ABSENT_NUM = 0xc0de
+        const val ABSENT_CONTACT = "!0000c0de"
         const val RADIO_ADDRESS = "tcp:radio"
         const val LEGACY_FIRMWARE = "2.0.0"
         const val PKI_FIRMWARE = "2.7.12"
