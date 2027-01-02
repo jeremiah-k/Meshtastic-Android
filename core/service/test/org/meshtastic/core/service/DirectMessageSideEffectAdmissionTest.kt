@@ -20,6 +20,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
@@ -90,6 +91,57 @@ class DirectMessageSideEffectAdmissionTest {
         assertTrue(fixture.nodeManager.nodeDBbyNodeNum.getValue(DEST_NUM).isFavorite)
         assertEquals(1, fixture.messageQueue.enqueued.size)
         assertEquals(1, fixture.analytics.actions.count { it.first == "message_send" })
+    }
+
+    @Test
+    fun `legacy source-bound favorite is recorded while its admin command is in flight`() = runTest {
+        val fixture = fixture(firmwareVersion = LEGACY_FIRMWARE)
+        val commandStarted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fixture.adminA.onSetFavorite = { _, _ ->
+            commandStarted.complete(Unit)
+            release.await()
+        }
+
+        val send = async { fixture.send.invoke("Hello", CONTACT, null, fixture.sourceA) }
+        commandStarted.await()
+
+        // The SDK command is enqueued but unanswered; the local favorite is already durable and cached.
+        assertIs<SendMessageOutcome.Queued>(send.await())
+        assertTrue(fixture.adminA.commands.isEmpty())
+        assertTrue(fixture.nodeRepository.nodeDBbyNum.value.getValue(DEST_NUM).isFavorite)
+        assertTrue(fixture.nodeManager.nodeDBbyNodeNum.getValue(DEST_NUM).isFavorite)
+
+        release.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("favorite:$DEST_NUM:true"), fixture.adminA.commands)
+        assertTrue(fixture.nodeRepository.nodeDBbyNum.value.getValue(DEST_NUM).isFavorite)
+        assertTrue(fixture.nodeManager.nodeDBbyNodeNum.getValue(DEST_NUM).isFavorite)
+    }
+
+    @Test
+    fun `a favorite stays recorded when its in-flight admin command later fails`() = runTest {
+        val fixture = fixture(firmwareVersion = LEGACY_FIRMWARE)
+        val commandStarted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fixture.adminA.onSetFavorite = { _, _ ->
+            commandStarted.complete(Unit)
+            release.await()
+        }
+        fixture.adminA.setFavoriteResult = AdminResult.Timeout
+
+        val send = async { fixture.send.invoke("Hello", CONTACT, null, fixture.sourceA) }
+        commandStarted.await()
+        assertIs<SendMessageOutcome.Queued>(send.await())
+        assertTrue(fixture.nodeRepository.nodeDBbyNum.value.getValue(DEST_NUM).isFavorite)
+        assertTrue(fixture.nodeManager.nodeDBbyNodeNum.getValue(DEST_NUM).isFavorite)
+
+        release.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf("favorite:$DEST_NUM:true"), fixture.adminA.commands)
+        assertTrue(fixture.nodeRepository.nodeDBbyNum.value.getValue(DEST_NUM).isFavorite)
+        assertTrue(fixture.nodeManager.nodeDBbyNodeNum.getValue(DEST_NUM).isFavorite)
     }
 
     @Test
@@ -580,11 +632,12 @@ class DirectMessageSideEffectAdmissionTest {
         val contacts = mutableListOf<SharedContact>()
         var onSetFavorite: suspend (NodeId, Boolean) -> Unit = { _, _ -> }
         var onAddContact: suspend (SharedContact) -> Unit = {}
+        var setFavoriteResult: AdminResult<Unit> = AdminResult.Success(Unit)
 
         override suspend fun setFavorite(node: NodeId, favorite: Boolean): AdminResult<Unit> {
             onSetFavorite(node, favorite)
             commands += "favorite:${node.raw}:$favorite"
-            return AdminResult.Success(Unit)
+            return setFavoriteResult
         }
 
         override suspend fun addContact(contact: SharedContact): AdminResult<Unit> {
