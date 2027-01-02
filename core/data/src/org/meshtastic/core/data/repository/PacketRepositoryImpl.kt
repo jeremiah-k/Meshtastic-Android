@@ -455,8 +455,7 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
                 }
             // The latch carries raw rows only; decoration below stays outside its first-emission watchdog. The
             // generation's own database handle rides along, so every mapped row names its supplying database and
-            // the
-            // reply-parent reads stay admitted to the exact database the rows came from.
+            // the reply-parent reads stay admitted to the exact database the rows came from.
             packetsFlow.map { packets -> Triple(db, packets, db.source) }
         }
         .mapLatest { (database, packets, dbSource) ->
@@ -1051,10 +1050,8 @@ class PacketRepositoryImpl(private val dbManager: DatabaseProvider, private val 
         emptyMap()
     } else {
         // Same retirement rule as the paged preview: a retained generation whose read target has moved on omits
-        // its
-        // reply parents rather than attaching rows from the newly active radio or touching a closed pool. The
-        // read
-        // stays batched — one admitted pass over all chunked ids per emission, never per-row.
+        // its reply parents rather than attaching rows from the newly active radio or touching a closed pool.
+        // The read stays batched — one admitted pass over all chunked ids per emission, never per-row.
         dbManager.withReadDb { active ->
             if (active !== database) return@withReadDb null
             withContext(dispatchers.io) {
