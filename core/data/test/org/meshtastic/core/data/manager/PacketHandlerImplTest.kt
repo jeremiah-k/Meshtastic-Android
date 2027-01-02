@@ -465,7 +465,7 @@ class PacketHandlerImplTest {
     }
 
     @Test
-    fun `a delayed ambiguous capture in one storage keeps a colliding row deadline in another storage`() = runTest {
+    fun `a delayed send in one storage keeps a colliding row deadline in another storage`() = runTest {
         val fake = FakePacketRepository()
         val scripted = ScriptedPacketRepository(fake)
         val fixture =
@@ -504,7 +504,6 @@ class PacketHandlerImplTest {
         assertNotEquals(claimA.attemptToken, claimB.attemptToken)
         assertFailsWith<IllegalStateException> { fixture.handler.sendQueuedData(claimB) }
 
-        fixture.databases.switchTo(firstDatabase)
         release.complete(Unit)
         runCurrent()
         assertIs<RadioRequestRejectedException>(sendA.await())
@@ -520,7 +519,7 @@ class PacketHandlerImplTest {
         assertTrue(fixture.timedOut(claimB.id, Routing.Error.TIMEOUT.value))
         assertNull(fixture.repository.getActiveAttemptToken(claimB.id))
         fixture.shutdown()
-        secondDatabase.close()
+        firstDatabase.close()
     }
 
     @Test
