@@ -46,8 +46,8 @@ import org.meshtastic.feature.messaging.component.MessageMenuAction
  * an unrelated database. The published token invalidates only: a database switch drops the selection and any pending
  * delete dialog, and never labels rows. A copy joins only rows the visible snapshot carries whose own token matches
  * both the selection and the published one, and writes the clipboard only when that result is non-empty. A delete
- * confirm dispatches the ids and row token captured when the dialog was initiated; the repository re-verifies that
- * token against the database it admits the write to.
+ * confirm consumes the ids and row token captured when the dialog was initiated and dispatches them once; the
+ * repository re-verifies that token against the database it admits the write to.
  */
 internal class MessageSelectionUi(
     val selection: MessageSelection,
@@ -86,13 +86,17 @@ internal class MessageSelectionUi(
         }
     }
 
-    /** Dispatches the ids and row token captured when the dialog was initiated, then closes the dialog. */
+    /**
+     * Consumes the ids and row token captured when the dialog was initiated, dispatches them once, clears the selection
+     * and closes the dialog. A repeated or stale confirm after consumption dispatches nothing.
+     */
     fun confirmDelete() {
-        pendingDelete.value?.let { (ids, token) ->
-            deleteMessages(ids, token)
-            selection.clear()
-            showDeleteDialog.value = false
-        }
+        val pending = pendingDelete.value ?: return
+        pendingDelete.value = null
+        val (ids, token) = pending
+        deleteMessages(ids, token)
+        selection.clear()
+        showDeleteDialog.value = false
     }
 
     /** Drops the pending delete without acting on it. */

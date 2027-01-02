@@ -155,6 +155,37 @@ class MessageSelectionUiTest {
     }
 
     @Test
+    fun deleteConfirmationIsConsumedOnceSoARepeatedConfirmDispatchesNothing() = runComposeUiTest {
+        val recorder = DeleteRecorder()
+        val sourceA = DatabaseSource()
+        val selectionUi =
+            show(
+                RecordingClipboard(),
+                recorder,
+                mutableStateOf<DatabaseSource?>(sourceA),
+                mutableStateOf(listOf<Message?>(message(1, sourceA))),
+            )
+
+        selectionUi.selection.toggle(message(1, sourceA))
+        waitUntil { onAllNodesWithText("1").fetchSemanticsNodes().isNotEmpty() }
+        onNodeWithContentDescription("Delete").performClick()
+        waitUntil { onAllNodesWithText("Delete").fetchSemanticsNodes().isNotEmpty() }
+        onNodeWithText("Delete").performClick()
+        waitForIdle()
+
+        assertEquals(1, recorder.calls.size)
+
+        // The confirmation is consumed when it acts: a stale captured callback firing again must not dispatch the
+        // same delete a second time.
+        selectionUi.confirmDelete()
+        waitForIdle()
+
+        assertEquals(1, recorder.calls.size)
+        assertEquals(listOf(1L), recorder.calls.single().first)
+        assertSame(sourceA, recorder.calls.single().second)
+    }
+
+    @Test
     fun sameSourceReloadKeepsSelectionAndPendingDeleteWhileRestorationStartsClean() = runComposeUiTest {
         val clipboard = RecordingClipboard()
         val recorder = DeleteRecorder()
