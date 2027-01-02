@@ -52,9 +52,15 @@ import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -94,6 +100,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -161,6 +168,130 @@ class MessageReplySendRouteTest {
             sendMessageUseCase.sent,
         )
         assertEquals(listOf<DatabaseSource?>(sourceA, sourceA), sendMessageUseCase.sentSources)
+    }
+
+    @Test
+    fun interruptedSendCommittedWhileWaitingClearsTheReplyTargetForTheNextSend() = runComposeUiTest {
+        seedConversation()
+        val scripted = scriptedSend()
+        val saveScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+        scripted.detachedSaveScope = saveScope
+        scripted.failAfterAdmittedSave = IllegalStateException("database operation timed out")
+        val admitted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        packetRepository.onAdmittedSave = {
+            admitted.complete(Unit)
+            release.await()
+        }
+        val viewModel = buildViewModel(sendUseCase = scripted)
+        try {
+            show(viewModel)
+            waitUntil { onAllNodesWithText(ROW_TEXT).fetchSemanticsNodes().isNotEmpty() }
+            waitUntil { viewModel.currentDraftOwner()?.contactKey == CONTACT_KEY }
+            val sourceA = assertNotNull(viewModel.currentDraftOwner()).source
+            captureReply()
+            replaceComposerText(FIRST_TEXT)
+            waitUntil { viewModel.draftMessage.value == FIRST_TEXT }
+            waitForIdle()
+
+            clickComposerSend()
+            waitUntil { scripted.sent.size == 1 }
+            waitUntil { admitted.isCompleted }
+            // The caller observed the interruption while the admitted transaction was still in progress.
+            assertFalse(release.isCompleted)
+
+            runOnUiThread { release.complete(Unit) }
+            waitUntil { fieldText().isEmpty() }
+            waitUntil { onAllNodesWithContentDescription(CANCEL_REPLY).fetchSemanticsNodes().isEmpty() }
+            waitForIdle()
+            packetRepository.onAdmittedSave = null
+
+            sendSecondAndAssertPlain(viewModel, scripted, sourceA)
+        } finally {
+            release.complete(Unit)
+            packetRepository.onAdmittedSave = null
+            saveScope.cancel()
+        }
+    }
+
+    @Test
+    fun sendFailureAfterTheAdmittedCommitClearsTheReplyTargetForTheNextSend() = runComposeUiTest {
+        seedConversation()
+        val scripted = scriptedSend()
+        scripted.failAfterAdmittedSave = IllegalStateException("send failed after commit")
+        val admitted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        packetRepository.onAdmittedSave = {
+            admitted.complete(Unit)
+            release.await()
+        }
+        val viewModel = buildViewModel(sendUseCase = scripted)
+        try {
+            show(viewModel)
+            waitUntil { onAllNodesWithText(ROW_TEXT).fetchSemanticsNodes().isNotEmpty() }
+            waitUntil { viewModel.currentDraftOwner()?.contactKey == CONTACT_KEY }
+            val sourceA = assertNotNull(viewModel.currentDraftOwner()).source
+            captureReply()
+            replaceComposerText(FIRST_TEXT)
+            waitUntil { viewModel.draftMessage.value == FIRST_TEXT }
+            waitForIdle()
+
+            clickComposerSend()
+            waitUntil { scripted.sent.size == 1 }
+            waitUntil { admitted.isCompleted }
+
+            // The admitted transaction commits before the failure reaches the caller, so acceptance is never reported.
+            runOnUiThread { release.complete(Unit) }
+            waitUntil { fieldText().isEmpty() }
+            waitUntil { onAllNodesWithContentDescription(CANCEL_REPLY).fetchSemanticsNodes().isEmpty() }
+            waitForIdle()
+            packetRepository.onAdmittedSave = null
+
+            sendSecondAndAssertPlain(viewModel, scripted, sourceA)
+        } finally {
+            release.complete(Unit)
+            packetRepository.onAdmittedSave = null
+        }
+    }
+
+    @Test
+    fun rolledBackSendKeepsTheReplyTargetForRetry() = runComposeUiTest {
+        seedConversation()
+        val scripted = scriptedSend()
+        packetRepository.savePacketFailure = IllegalStateException("admitted transaction rolled back")
+        val viewModel = buildViewModel(sendUseCase = scripted)
+        show(viewModel)
+        waitUntil { onAllNodesWithText(ROW_TEXT).fetchSemanticsNodes().isNotEmpty() }
+        waitUntil { viewModel.currentDraftOwner()?.contactKey == CONTACT_KEY }
+        val sourceA = assertNotNull(viewModel.currentDraftOwner()).source
+        captureReply()
+        replaceComposerText(FIRST_TEXT)
+        waitUntil { viewModel.draftMessage.value == FIRST_TEXT }
+        waitForIdle()
+
+        clickComposerSend()
+        waitUntil { scripted.sent.size == 1 }
+        waitForIdle()
+        assertTrue(
+            packetRepository.storedPackets.none { it.packet.status == MessageStatus.QUEUED },
+            "the rolled-back send persisted no queued row",
+        )
+        // The failed send keeps both the draft and its reply target so the retry still answers the earlier message.
+        assertEquals(FIRST_TEXT, fieldText())
+        onNodeWithContentDescription(CANCEL_REPLY).assertIsDisplayed()
+
+        packetRepository.savePacketFailure = null
+        clickComposerSend()
+        waitUntil { scripted.sent.size == 2 }
+        assertEquals(
+            listOf(
+                ScriptedSendMessageUseCase.Sent(FIRST_TEXT, CONTACT_KEY, REPLY_PACKET_ID, sourceA),
+                ScriptedSendMessageUseCase.Sent(FIRST_TEXT, CONTACT_KEY, REPLY_PACKET_ID, sourceA),
+            ),
+            scripted.sent,
+        )
+        waitUntil { fieldText().isEmpty() }
+        waitUntil { onAllNodesWithContentDescription(CANCEL_REPLY).fetchSemanticsNodes().isEmpty() }
     }
 
     @Test
@@ -517,6 +648,26 @@ class MessageReplySendRouteTest {
         )
     }
 
+    /** Sends [SECOND_TEXT] through the composer and asserts the reply target no longer rides on it. */
+    private fun ComposeUiTest.sendSecondAndAssertPlain(
+        viewModel: MessageViewModel,
+        scripted: ScriptedSendMessageUseCase,
+        sourceA: DatabaseSource?,
+    ) {
+        replaceComposerText(SECOND_TEXT)
+        waitUntil { viewModel.draftMessage.value == SECOND_TEXT }
+        waitForIdle()
+        clickComposerSend()
+        waitUntil { scripted.sent.size == 2 }
+        assertEquals(
+            listOf(
+                ScriptedSendMessageUseCase.Sent(FIRST_TEXT, CONTACT_KEY, REPLY_PACKET_ID, sourceA),
+                ScriptedSendMessageUseCase.Sent(SECOND_TEXT, CONTACT_KEY, null, sourceA),
+            ),
+            scripted.sent,
+        )
+    }
+
     /** Captures the reply through the row's own UI: the bubble's double-click bar, then the actions sheet's Reply. */
     private fun ComposeUiTest.captureReply() {
         onNodeWithText(ROW_TEXT).performTouchInput { doubleClick() }
@@ -675,6 +826,15 @@ class MessageReplySendRouteTest {
         val finished = mutableListOf<Sent>()
         val gates = mutableListOf<CompletableDeferred<Unit>>()
 
+        /**
+         * When set with [failAfterAdmittedSave], the admitted save runs detached on this scope and the caller throws
+         * while the transaction is in progress; otherwise the inline save completes before the failure is thrown.
+         */
+        var detachedSaveScope: CoroutineScope? = null
+
+        /** Thrown to the caller after the admitted save starts (detached) or completes (inline); consumed once. */
+        var failAfterAdmittedSave: Throwable? = null
+
         override suspend fun invoke(
             text: String,
             contactKey: String,
@@ -697,7 +857,29 @@ class MessageReplySendRouteTest {
                                 id = 1
                                 status = MessageStatus.QUEUED
                             }
-                    if (
+                    val failure = failAfterAdmittedSave
+                    val detached = detachedSaveScope
+                    if (failure != null && detached != null) {
+                        failAfterAdmittedSave = null
+                        detached.launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                packetRepository.saveQueuedPacketAdmitted(
+                                    myNodeNum = 0,
+                                    contactKey = contactKey,
+                                    packet = queued,
+                                    receivedTime = 0L,
+                                    source = expectedSource,
+                                    clearDraftMatching = clearDraftMatching,
+                                )
+                            } catch (cancellation: CancellationException) {
+                                throw cancellation
+                            } catch (_: Exception) {
+                                // A rolled-back detached save records its failure on the draft clear token.
+                            }
+                        }
+                        throw failure
+                    }
+                    val saved =
                         packetRepository.saveQueuedPacketAdmitted(
                             myNodeNum = 0,
                             contactKey = contactKey,
@@ -705,12 +887,12 @@ class MessageReplySendRouteTest {
                             receivedTime = 0L,
                             source = expectedSource,
                             clearDraftMatching = clearDraftMatching,
-                        ) == null
-                    ) {
-                        SendMessageOutcome.Refused
-                    } else {
-                        SendMessageOutcome.Queued(1)
+                        )
+                    if (failure != null) {
+                        failAfterAdmittedSave = null
+                        throw failure
                     }
+                    if (saved == null) SendMessageOutcome.Refused else SendMessageOutcome.Queued(1)
                 } else {
                     SendMessageOutcome.Queued(1)
                 }
