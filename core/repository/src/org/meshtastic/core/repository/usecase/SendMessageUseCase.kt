@@ -251,14 +251,23 @@ class SendMessageUseCaseImpl(
         try {
             if (capabilities.canSendVerifiedContacts) {
                 // Best-effort: inform firmware of the destination's public key for its NodeDB cache. The MeshPacket
-                // itself carries the key directly, so the message can be encrypted regardless.
+                // itself carries the key directly, so the message can be encrypted regardless. A destination with no
+                // row in the source's database has no stored key, and the keyless fallback the old lookup built was
+                // refused by the share path, so a missing row sends nothing.
                 val destNode = nodeRepository.getNodeForSource(dest, source) ?: return
                 sendSharedContact(destNode, source, session)
                 return
             }
             // Legacy favoriting only applies to old-style DMs without PKI
             if (channel != null || isClientBase) return
-            val destNode = nodeRepository.getNodeForSource(dest, source) ?: return
+            val destNode = nodeRepository.getNodeForSource(dest, source)
+            if (destNode == null) {
+                val target = legacyFavoriteTarget(dest) ?: return
+                // A destination with no row has no local node to update, so setFavoriteOn reports false even when
+                // the radio command was sent.
+                radioController.setFavoriteOn(session, source, target, favorite = true)
+                return
+            }
             if (!destNode.isFavorite) {
                 favoriteNode(destNode, source, session)
             }
@@ -268,6 +277,14 @@ class SendMessageUseCaseImpl(
             Logger.w(ex) { "Direct message side effects skipped" }
         }
     }
+
+    /**
+     * The favorite target for a legacy direct message to a destination with no row in the selected database: a minimal
+     * node for the destination number, like the old non-null lookup fallback supplied. The favorite reaches only the
+     * radio: the bound admission refuses the local write for an absent row, so no row, cache entry, or pending favorite
+     * is created. A destination that does not resolve to a nonzero node number has no valid target and sends nothing.
+     */
+    private fun legacyFavoriteTarget(dest: String): Node? = NodeAddress.idToNum(dest)?.takeIf { it != 0 }?.let(::Node)
 
     /** Captures the active source for a source-less direct message, or null when it cannot be read. */
     @Suppress("TooGenericExceptionCaught") // Side effects stay best-effort even when the active source cannot be read.
