@@ -16,6 +16,8 @@
  */
 package org.meshtastic.core.database.dao
 
+import androidx.room3.executeSQL
+import androidx.room3.useWriterConnection
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okio.ByteString.Companion.toByteString
@@ -28,6 +30,7 @@ import org.meshtastic.proto.User
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -84,6 +87,47 @@ abstract class CommonNodeInfoDaoTest {
         val result = dao.getNodeByNum(1234)
         assertNotNull(result)
         assertEquals("Test Node", result.node.longName)
+    }
+
+    @Test
+    fun setFavoriteWritesOnlyTheFavoriteColumn() = runTest {
+        createDb()
+        fun nodeUser(longName: String) = User.Builder()
+            .also { wb ->
+                wb.long_name = longName
+                wb.id = "!test"
+                wb.hw_model = org.meshtastic.proto.HardwareModel.TBEAM
+            }
+            .build()
+        val node = NodeEntity(num = 1234, user = nodeUser("Before"), lastHeard = (nowMillis / 1000).toInt())
+        dao.upsert(node)
+        dao.upsert(node.copy(user = nodeUser("After")))
+        // Abort any write that names long_name, so a read-then-upsert favorite writer cannot pass as a column update.
+        database.useWriterConnection { transactor ->
+            transactor.executeSQL(
+                """
+                CREATE TRIGGER abort_long_name_update
+                BEFORE UPDATE OF long_name ON nodes
+                BEGIN
+                    SELECT RAISE(ABORT, 'long_name is not writable here');
+                END
+                """
+                    .trimIndent(),
+            )
+        }
+
+        assertEquals(1, dao.setFavorite(1234, true))
+        val stored = assertNotNull(dao.getNodeByNum(1234))
+        assertTrue(stored.node.isFavorite)
+        assertEquals("After", stored.node.longName)
+        assertEquals("After", stored.node.user.long_name)
+
+        // Control: the same trigger fires for a full-row write through the DAO.
+        assertFails { dao.upsert(node.copy(user = nodeUser("Control"))) }
+        val afterControl = assertNotNull(dao.getNodeByNum(1234))
+        assertTrue(afterControl.node.isFavorite)
+        assertEquals("After", afterControl.node.longName)
+        assertEquals("After", afterControl.node.user.long_name)
     }
 
     @Test
