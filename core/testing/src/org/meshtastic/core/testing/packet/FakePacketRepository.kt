@@ -186,7 +186,7 @@ class FakePacketRepository :
      * admitted under, so tests can hold two databases' drafts for the same contact key at once while a reopened pool
      * over the same storage sees the draft of its predecessor.
      */
-    private val draftsByStorage = mutableMapOf<String, MutableMap<String, String>>()
+    private val draftsByStorage = mutableStateFlow<Map<String, Map<String, String>>>(emptyMap())
 
     /**
      * When set, every [getDraft] captures its result and then suspends on it: a scripted window in which a test can
@@ -307,7 +307,6 @@ class FakePacketRepository :
             draftWriteLog.value = emptyList()
             admittedSaveLog.value = emptyList()
             draftReadRequestLog.value = emptyList()
-            draftsByStorage.clear()
             lastReadLog.value = emptyList()
             pagedRequestLog.value = emptyList()
             showTranslatedWrites.clear()
@@ -343,7 +342,10 @@ class FakePacketRepository :
 
     /** Seeds the stored draft for [contactKey] under [source] without recording a [setDraft] call. */
     fun seedDraft(contactKey: String, draft: String, source: DatabaseSource = messageSourceState.value) {
-        draftsByStorage.getOrPut(source.sameStorageKey) { mutableMapOf() }[contactKey] = draft
+        val storageKey = source.sameStorageKey
+        draftsByStorage.update { drafts ->
+            drafts + (storageKey to (drafts[storageKey].orEmpty() + (contactKey to draft)))
+        }
         if (source == messageSourceState.value) updateSettings(contactKey) { it.copy(draft = draft) }
     }
 
@@ -352,7 +354,7 @@ class FakePacketRepository :
      * storage it does not currently publish, which the source-guarded [getDraft] never returns.
      */
     fun storedDraft(contactKey: String, source: DatabaseSource): String? =
-        draftsByStorage[source.sameStorageKey]?.get(contactKey)
+        draftsByStorage.value[source.sameStorageKey]?.get(contactKey)
 
     /** Seeds a row under a chosen [id], so a test can name the identity a production call must carry. */
     fun seedPacket(
@@ -396,7 +398,10 @@ class FakePacketRepository :
     fun seedContactSettings(contactSettings: ContactSettings) {
         settings.update { it + (contactSettings.contactKey to contactSettings) }
         val storageKey = messageSourceState.value.sameStorageKey
-        draftsByStorage.getOrPut(storageKey) { mutableMapOf() }[contactSettings.contactKey] = contactSettings.draft
+        draftsByStorage.update { drafts ->
+            drafts +
+                (storageKey to (drafts[storageKey].orEmpty() + (contactSettings.contactKey to contactSettings.draft)))
+        }
     }
 
     private fun textRows() = rows.value.filter { it.packet.dataType == TEXT_PORT }
@@ -1059,10 +1064,19 @@ class FakePacketRepository :
             // exact stored bytes in the same write that accepted the row. The positive committed result is recorded
             // only after both the insert and this conditional clear have been admitted.
             clearDraftMatching?.let { clear ->
-                val storedDrafts = draftsByStorage[source.sameStorageKey]
-                val storedDraft = storedDrafts?.get(contactKey)
-                if (storedDrafts != null && storedDraft != null && clear.matchesStoredDraft(storedDraft)) {
-                    storedDrafts[contactKey] = ""
+                val storageKey = source.sameStorageKey
+                var cleared = false
+                draftsByStorage.update { drafts ->
+                    val storedDrafts = drafts[storageKey]
+                    val storedDraft = storedDrafts?.get(contactKey)
+                    cleared = storedDraft != null && clear.matchesStoredDraft(storedDraft)
+                    if (cleared) {
+                        drafts + (storageKey to (storedDrafts!! + (contactKey to "")))
+                    } else {
+                        drafts
+                    }
+                }
+                if (cleared) {
                     updateSettings(contactKey) { it.copy(draft = "") }
                     draftWriteLog.update { it + DraftWrite(contactKey, "", source, applied = true) }
                 }
@@ -1643,7 +1657,10 @@ class FakePacketRepository :
             draftWriteLog.update { it + DraftWrite(contactKey, draft, source, admitted) }
             return false
         }
-        draftsByStorage.getOrPut(source!!.sameStorageKey) { mutableMapOf() }[contactKey] = draft
+        val storageKey = source!!.sameStorageKey
+        draftsByStorage.update { drafts ->
+            drafts + (storageKey to (drafts[storageKey].orEmpty() + (contactKey to draft)))
+        }
         updateSettings(contactKey) { it.copy(draft = draft) }
         onDraftWriteAdmitted?.invoke()
         // The record is a completion signal, not an entry signal: it lands only after the settings mutation
@@ -1657,7 +1674,7 @@ class FakePacketRepository :
         draftReadRequestLog.update { it + DraftReadRequest(contactKey, source) }
         val captured =
             if (source != null && source == messageSourceState.value) {
-                draftsByStorage[source.sameStorageKey]?.get(contactKey).orEmpty()
+                draftsByStorage.value[source.sameStorageKey]?.get(contactKey).orEmpty()
             } else {
                 null
             }
@@ -1691,7 +1708,8 @@ class FakePacketRepository :
         rows.value = emptyList()
         reactions.value = emptyList()
         settings.value = emptyMap()
-        draftsByStorage.remove(messageSourceState.value.sameStorageKey)
+        val storageKey = messageSourceState.value.sameStorageKey
+        draftsByStorage.update { it - storageKey }
     }
 
     /** Every [updateFilteredBySender] call as the sender and flag, in call order. */
